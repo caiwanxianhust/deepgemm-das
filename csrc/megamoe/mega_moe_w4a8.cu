@@ -15,7 +15,8 @@
 //   - BM64 uses runtime grid sizes; BM16/32 use grid=64/dispatch=2.
 //     All BMs share the count-pull and CTA0 rank-barrier protocol.
 //     Scratch capacity and full-grid residency are checked on the host.
-//   - E/P pre-pull split remains a runtime parameter for both shapes.
+//   - Other 512-aligned shapes use the generic BM64 entry with NGROUP=1.
+//     The generic hang-fix entry selects runtime E/P by model shape and token count.
 //
 // 默认值策略（host 内部选，env 只做覆盖；调用方无需设任何环境变量）：
 //   W4A8_BM               不设置：V4.1 EP8/384 experts 且 T<=96 用16，否则64
@@ -42,9 +43,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <torch/python.h>
@@ -55,8 +59,8 @@
 #include "kernels/w4a8/workspace_w4a8.cuh"
 #include "kernels/w4a8/buffer_layout_w4a8.cuh"
 #include "kernels/w4a8/mega_moe_kernel_split_w4a8_bm64.cuh"
+#include "kernels/w4a8/mega_moe_kernel_w4a8_bm64_generic.cuh"
 #include "kernels/w4a8/mega_moe_preprocess_int8.cuh"
-#include "mega_moe_w4a8_hang_fix.cuh"
 
 namespace deep_gemm::mega::w4a8 {
 
@@ -118,7 +122,8 @@ static W4A8GridPlan w4a8_grid_plan() {
 static void w4a8_prepull_from_env(int* out_e, int* out_p, int num_tokens,
                                   int grid, int experts_per_rank,
                                   bool shape_v41, int num_ranks,
-                                  int l1_ngroup) {
+                                  int l1_ngroup, bool generic = false,
+                                  std::pair<int, int> generic_default = {}) {
     const char* e_env = std::getenv("W4A8_L1_PREPULL_EXPERTS");
     const char* p_env = std::getenv("W4A8_L1_PULL_SMS");
     const bool e_set = (e_env != nullptr && e_env[0] != '\0');
@@ -127,6 +132,8 @@ static void w4a8_prepull_from_env(int* out_e, int* out_p, int num_tokens,
     if (e_set || p_set) {
         e = e_set ? w4a8_env_int("W4A8_L1_PREPULL_EXPERTS", 0) : 0;
         p = p_set ? w4a8_env_int("W4A8_L1_PULL_SMS", 0) : 0;
+    } else if (generic) {
+        std::tie(e, p) = generic_default;
     } else if (shape_v41 && num_ranks == 8 && experts_per_rank == 48 &&
                l1_ngroup == 3 && grid == 240 && num_tokens >= 1024 &&
                w4a8_cached_control_enabled()) {
@@ -173,6 +180,64 @@ static void init_dbug_level_from_env() {
 static void init_dbug_level_from_env() {}
 #endif
 
+enum class W4A8Shape { v41, v41_dspark, v42, generic };
+
+static W4A8Shape w4a8_shape(int hidden, int intermediate_hidden, int topk) {
+    if (hidden == 5120 && intermediate_hidden == 2304) {
+        if (topk == 6) return W4A8Shape::v41;
+        if (topk == 3) return W4A8Shape::v41_dspark;
+    }
+    if (hidden == 6144 && intermediate_hidden == 2048 && topk == 8)
+        return W4A8Shape::v42;
+    return W4A8Shape::generic;
+}
+
+static W4A8Shape w4a8_validate_config(int ranks, int experts, int capacity, int topk,
+                                      int hidden, int intermediate_hidden) {
+    TORCH_CHECK(ranks > 0 && ranks <= kMaxRanks, "W4A8: num_ranks must be in [1, ", kMaxRanks, "]");
+    TORCH_CHECK(experts > 0 && experts % ranks == 0,
+                "W4A8: physical num_experts must be positive and divisible by num_ranks");
+    const int experts_per_rank = experts / ranks;
+    TORCH_CHECK(experts_per_rank <= kWarpSize * kW4A8ExpertsPerLaneCap,
+                "W4A8: num_experts_per_rank must be <= ", kWarpSize * kW4A8ExpertsPerLaneCap,
+                " (LDS-capped scheduler expert cache), got ", experts_per_rank);
+    TORCH_CHECK(capacity > 0, "W4A8: num_max_tokens_per_rank must be positive");
+    TORCH_CHECK(topk > 0 && topk <= kWarpSize, "W4A8: num_topk must be in [1, ", kWarpSize, "]");
+
+    const auto shape = w4a8_shape(hidden, intermediate_hidden, topk);
+    if (shape == W4A8Shape::generic) {
+        TORCH_CHECK(hidden > 0 && intermediate_hidden > 0 &&
+                        hidden % 512 == 0 && intermediate_hidden % 512 == 0,
+                    "W4A8 generic BM64 requires hidden and intermediate_hidden to be positive multiples of 512, got ",
+                    hidden, "/", intermediate_hidden);
+        TORCH_CHECK(intermediate_hidden / 256 <= std::numeric_limits<uint64_t>::digits,
+                    "W4A8 generic BM64: the L2 ready mask requires at most 64 L1 N tiles");
+        TORCH_CHECK(static_cast<int64_t>(hidden) * intermediate_hidden <= std::numeric_limits<int>::max(),
+                    "W4A8 generic BM64: packed weight offsets exceed the GEMM's 32-bit index range");
+        // Keep the int64 routing table and the 16-byte combine vectors aligned.
+        TORCH_CHECK(capacity % 4 == 0,
+                    "W4A8 generic BM64: token capacity must be a multiple of 4");
+    }
+
+    constexpr uint64_t index_limit = std::numeric_limits<uint32_t>::max();
+    const uint64_t routed_slots = static_cast<uint64_t>(capacity) * topk;
+    const uint64_t source_index_count = static_cast<uint64_t>(experts) * ranks * capacity;
+    TORCH_CHECK(routed_slots <= index_limit && source_index_count <= index_limit,
+                "W4A8: token capacity exceeds the 32-bit routing index range");
+
+    const uint64_t unaligned_pool_tokens =
+        static_cast<uint64_t>(ranks) * capacity * std::min(topk, experts_per_rank) +
+        static_cast<uint64_t>(experts_per_rank) * (kMaxCandidateBlockM - 1);
+    TORCH_CHECK(unaligned_pool_tokens + kLCMCandidateBlockM - 1 <= index_limit,
+                "W4A8: token capacity exceeds the 32-bit workspace pool index range");
+    const auto pool_blocks = align_u64(unaligned_pool_tokens, kLCMCandidateBlockM) / 64;
+    const uint64_t max_n_tiles =
+        std::max(2 * static_cast<int64_t>(intermediate_hidden), static_cast<int64_t>(hidden)) / 512;
+    TORCH_CHECK(pool_blocks * max_n_tiles + kW4A8MaxNumSMs <= index_limit,
+                "W4A8: token capacity and dimensions exceed the 32-bit BM64 tile index range");
+    return shape;
+}
+
 // ============================================================================
 // Buffer size calculation + slicing
 //
@@ -188,12 +253,8 @@ get_symm_buffer_size_for_w4a8_mega_moe(
     int num_ranks, int num_experts,
     int num_max_tokens_per_rank, int num_topk,
     int hidden, int intermediate_hidden) {
-    TORCH_CHECK(num_experts % num_ranks == 0, "num_experts must be divisible by num_ranks");
-    const bool shape_v41 = (hidden == 5120 && intermediate_hidden == 2304);
-    const bool shape_v42 = (hidden == 6144 && intermediate_hidden == 2048);
-    TORCH_CHECK(shape_v41 || shape_v42,
-                "W4A8 supports (H=5120, IH=2304) and (H=6144, IH=2048), got hidden=",
-                hidden, " intermediate_hidden=", intermediate_hidden);
+    w4a8_validate_config(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                         hidden, intermediate_hidden);
     // Fail at buffer-allocation time (model load) rather than on the first
     // forward if this device's grid has no instantiation.
     (void)w4a8_grid_plan();
@@ -276,7 +337,31 @@ static void mega_moe_preprocess_int8_launch(
     torch::Tensor out_topk_idx,
     torch::Tensor out_topk_weights,
     int64_t rows) {
-    TORCH_CHECK(x_bf16.dim() == 2, "x_bf16 must be 2D");
+    TORCH_CHECK(x_bf16.dim() == 2 && x_bf16.scalar_type() == torch::kBFloat16 &&
+                    x_bf16.size(1) > 0 && x_bf16.size(1) % 8 == 0 &&
+                    x_bf16.size(1) <= std::numeric_limits<int>::max() - 2048,
+                "W4A8 preprocess: x_bf16 must be a BF16 matrix with a vector-aligned hidden dimension");
+    TORCH_CHECK(topk_idx.dim() == 2 && topk_idx.size(1) > 0 && topk_idx.size(1) <= kWarpSize &&
+                    topk_idx.sizes() == topk_weights.sizes(),
+                "W4A8 preprocess: topk_idx and topk_weights must have matching [rows, topk] shapes");
+    TORCH_CHECK(topk_idx.scalar_type() == torch::kInt64 || topk_idx.scalar_type() == torch::kInt32,
+                "W4A8 preprocess: topk_idx must be int32 or int64");
+    TORCH_CHECK(topk_weights.scalar_type() == torch::kFloat32 || topk_weights.scalar_type() == torch::kBFloat16,
+                "W4A8 preprocess: topk_weights must be FP32 or BF16");
+    TORCH_CHECK(out_int8.dim() == 2 && out_int8.size(1) == x_bf16.size(1) &&
+                    out_int8.scalar_type() == torch::kInt8 && out_scale.numel() >= out_int8.size(0) &&
+                    out_topk_idx.dim() == 2 && out_topk_idx.size(0) == out_int8.size(0) &&
+                    out_topk_idx.size(1) == topk_idx.size(1) &&
+                    out_topk_weights.sizes() == out_topk_idx.sizes(),
+                "W4A8 preprocess: output buffers do not match the input hidden dimension or top-k");
+    TORCH_CHECK(rows >= 0 && rows <= std::numeric_limits<int>::max() &&
+                    rows <= x_bf16.size(0) && rows <= topk_idx.size(0) && rows <= out_int8.size(0),
+                "W4A8 preprocess: rows exceed the input or output capacity");
+    for (const auto& tensor : {x_bf16, topk_idx, topk_weights, out_int8, out_scale,
+                               out_topk_idx, out_topk_weights}) {
+        TORCH_CHECK(tensor.is_cuda() && tensor.device() == x_bf16.device() && tensor.is_contiguous(),
+                    "W4A8 preprocess: all tensors must be contiguous and on the same CUDA device");
+    }
     const int hidden = static_cast<int>(x_bf16.size(1));
     const int topk = static_cast<int>(topk_idx.size(1));
     const int n_rows = static_cast<int>(rows);
@@ -375,64 +460,42 @@ static void w4a8_mega_moe_launch(
     TORCH_CHECK(l1_weights_sf.scalar_type() == torch::kFloat32, "l1_weights_sf must be FP32");
     TORCH_CHECK(l2_weights_sf.scalar_type() == torch::kFloat32, "l2_weights_sf must be FP32");
 
+    TORCH_CHECK(y.dim() == 2 && y.size(1) > 0 && y.size(1) <= std::numeric_limits<int>::max(),
+                "W4A8: y must be a [num_tokens, hidden] matrix");
+    TORCH_CHECK(y.size(0) <= num_max_tokens_per_rank,
+                "W4A8: num_tokens=", y.size(0), " exceeds num_max_tokens_per_rank=", num_max_tokens_per_rank);
     const int num_tokens = static_cast<int>(y.size(0));
     const int hidden = static_cast<int>(y.size(1));
+    TORCH_CHECK(sym_buffer_ptrs.size() <= kMaxRanks, "W4A8: too many peer buffers");
     const int num_ranks = static_cast<int>(sym_buffer_ptrs.size());
-    TORCH_CHECK(num_experts % num_ranks == 0, "num_experts must be divisible by num_ranks");
+    TORCH_CHECK(rank_idx >= 0 && rank_idx < num_ranks, "W4A8: rank_idx is outside the peer group");
+
+    // A packed weight may expose [E,N,K/2] or the physical HIPC N32 axes.
+    const auto packed_shape = [](const torch::Tensor& weight, const char* name) {
+        const auto sizes = weight.sizes();
+        if (sizes.size() == 3) {
+            TORCH_CHECK(sizes[2] <= std::numeric_limits<int>::max() / 2, "W4A8: invalid packed K");
+            return std::make_tuple(sizes[0], sizes[1], 2 * sizes[2]);
+        }
+        TORCH_CHECK(sizes.size() == 6 && sizes[3] == 4 && sizes[4] == 32 && sizes[5] == 8,
+                    "W4A8: ", name, " must be [E,N,K/2] or [E,K/64,N/32,4,32,8] HIPC packed");
+        TORCH_CHECK(sizes[1] <= std::numeric_limits<int>::max() / 64 &&
+                        sizes[2] <= std::numeric_limits<int>::max() / 32,
+                    "W4A8: invalid HIPC packed dimensions");
+        return std::make_tuple(sizes[0], 32 * sizes[2], 64 * sizes[1]);
+    };
+    const auto [ep_r1, ih2, hid1] = packed_shape(l1_weights, "l1_weights");
+    const auto [ep_r2, hid2, ih] = packed_shape(l2_weights, "l2_weights");
+    TORCH_CHECK(ih > 0 && ih <= std::numeric_limits<int>::max() / 2, "W4A8: invalid intermediate_hidden");
+    const int intermediate_hidden = static_cast<int>(ih);
+    const auto shape = w4a8_validate_config(num_ranks, num_experts, num_max_tokens_per_rank,
+                                          num_topk, hidden, intermediate_hidden);
     const int num_experts_per_rank = num_experts / num_ranks;
-    TORCH_CHECK(num_tokens <= num_max_tokens_per_rank,
-                "num_tokens=", num_tokens, " exceeds num_max_tokens_per_rank=",
-                num_max_tokens_per_rank);
-
-    // Weights: [E, 2*IH, H/2] int8 (HIPC N32 pack), or the 6D view of the same
-    // storage [E, K/64, N/32, 4, 32, 8].
-    const auto l1_sizes = l1_weights.sizes();
-    const auto l2_sizes = l2_weights.sizes();
-    const int l1_dim = static_cast<int>(l1_sizes.size());
-    const int l2_dim = static_cast<int>(l2_sizes.size());
-
-    int ep_r1, ih2, hid1, ep_r2, hid2, ih;
-    if (l1_dim == 3) {
-        ep_r1 = static_cast<int>(l1_sizes[0]);
-        ih2 = static_cast<int>(l1_sizes[1]);
-        hid1 = static_cast<int>(l1_sizes[2]) * 2;
-    } else if (l1_dim == 6) {
-        ep_r1 = static_cast<int>(l1_sizes[0]);
-        const int l1_total = static_cast<int>(l1_weights.numel()) / ep_r1;
-        ih2 = l1_total * 2 / hidden;
-        hid1 = hidden;
-    } else {
-        TORCH_CHECK(false, "l1_weights must be 3D packed or 6D HIPC, got ", l1_dim, "D");
-    }
-
-    if (l2_dim == 3) {
-        ep_r2 = static_cast<int>(l2_sizes[0]);
-        hid2 = static_cast<int>(l2_sizes[1]);
-        ih = static_cast<int>(l2_sizes[2]) * 2;
-    } else if (l2_dim == 6) {
-        ep_r2 = static_cast<int>(l2_sizes[0]);
-        const int l2_total = static_cast<int>(l2_weights.numel()) / ep_r2;
-        ih = l2_total * 2 / hidden;
-        hid2 = hidden;
-    } else {
-        TORCH_CHECK(false, "l2_weights must be 3D packed or 6D HIPC, got ", l2_dim, "D");
-    }
-
-    const int intermediate_hidden = ih;
-    // Shape A: V4.1 main MoE (topk=6, H=5120, IH=2304; EP8 48/rank or EP4 96/rank).
-    // Shape A2: V4.1 DSpark MoE (topk=3, H=5120, IH=2304; EP8 16/rank or EP4 32/rank).
-    // Shape B: 16 ranks, 16 experts/rank, topk 8, H=6144, IH=2048.
-    const bool shape_v41 = (hidden == 5120 && intermediate_hidden == 2304 &&
-                            num_topk == 6);
-    const bool shape_v41_dspark = (hidden == 5120 && intermediate_hidden == 2304 &&
-                                   num_topk == 3);
+    const bool shape_v41 = shape == W4A8Shape::v41;
+    const bool shape_v41_dspark = shape == W4A8Shape::v41_dspark;
     const bool shape_v41_any = shape_v41 || shape_v41_dspark;
-    const bool shape_v42 = (hidden == 6144 && intermediate_hidden == 2048 &&
-                            num_topk == 8);
-    TORCH_CHECK(shape_v41_any || shape_v42,
-                "W4A8 supports (topk=6/3, H=5120, IH=2304) and "
-                "(topk=8, H=6144, IH=2048), got topk=", num_topk,
-                " hidden=", hidden, " intermediate_hidden=", intermediate_hidden);
+    const bool generic = shape == W4A8Shape::generic;
+
     // Measured on V4.1 EP8: BM16 wins through T=96; BM64 wins at 128/256.
     // On V4.1 EP4 (96 experts/rank), BM64 (grid=216, 3 CTA/CU) beats BM16
     // (grid=64, 1 CTA/CU) even at T=32/128 (1.35 vs 1.87 ms, 1.51 vs 2.30 ms),
@@ -457,19 +520,28 @@ static void w4a8_mega_moe_launch(
     TORCH_CHECK(hid2 == hidden, "l2 hidden mismatch");
     TORCH_CHECK(ep_r1 == num_experts_per_rank, "l1 expert count mismatch");
     TORCH_CHECK(ep_r2 == num_experts_per_rank, "l2 expert count mismatch");
-    TORCH_CHECK(num_experts_per_rank <= 64 * kW4A8ExpertsPerLaneCap,
-                "W4A8: num_experts_per_rank must be <= ", 64 * kW4A8ExpertsPerLaneCap,
-                " (LDS-capped scheduler expert cache), got ", num_experts_per_rank);
-
-    // L2 preempt tail: V4.1 only instantiates 48 (the static schedule, tail=0,
-    // is not compiled for this shape).
-    int preempt_tail = 48;
-    if (const char* tail_env = std::getenv("W4A8_L2_PREEMPT_TAIL")) {
-        if (tail_env[0] != '\0') preempt_tail = std::atoi(tail_env);
+    if (generic) {
+        for (const auto& tensor : {y, l1_weights, l2_weights, l1_weights_sf, l2_weights_sf,
+                                   sym_buffer, local_buffer}) {
+            TORCH_CHECK(tensor.device() == y.device() && tensor.is_contiguous(),
+                        "W4A8 generic BM64: all tensors must be contiguous and on the output device");
+        }
+        TORCH_CHECK(l1_weights_sf.numel() == ep_r1 * ih2 && l2_weights_sf.numel() == ep_r2 * hid2,
+                    "W4A8 generic BM64: expected one FP32 weight scale per expert and output channel");
+        TORCH_CHECK(sym_buffer.scalar_type() == torch::kInt8 && local_buffer.scalar_type() == torch::kInt8 &&
+                        static_cast<uint64_t>(sym_buffer.numel()) == get_total_ipc_buffer_bytes(
+                            num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden) &&
+                        static_cast<uint64_t>(local_buffer.numel()) == get_local_buffer_total_bytes(
+                            num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, intermediate_hidden),
+                    "W4A8 generic BM64: workspace size does not match the launch configuration");
     }
-    TORCH_CHECK(preempt_tail == 48,
-                "W4A8 V4.1 subset only instantiates W4A8_L2_PREEMPT_TAIL=48, got ",
-                preempt_tail);
+
+    // The specialized implementation splits off a 48-expert L2 tail.
+    // The generic implementation uses tickets for the whole L2.
+    const int preempt_tail = generic ? 0 :
+        w4a8_env_int("W4A8_L2_PREEMPT_TAIL", kW4A8L2PreemptTail);
+    TORCH_CHECK(generic || preempt_tail == kW4A8L2PreemptTail,
+                "W4A8 specialized BM64 requires W4A8_L2_PREEMPT_TAIL=48, got ", preempt_tail);
 
     // Watchdog is selected at build time; spin-trap termination stays disabled.
     int spin_trap = 0;
@@ -492,7 +564,7 @@ static void w4a8_mega_moe_launch(
     //   selected through an explicit W4A8_L1_NGROUP=3.
     const int l1_n_tiles_pre = (2 * intermediate_hidden) / 512;
     int l1_ngroup = 1;
-    if (l1_n_tiles_pre % 4 == 0 && num_tokens >= 2048) {
+    if (!generic && l1_n_tiles_pre % 4 == 0 && num_tokens >= 2048) {
         l1_ngroup = 4;
     }
     if (const char* ngroup_env = block_m == 64 ? std::getenv("W4A8_L1_NGROUP") : nullptr) {
@@ -500,6 +572,7 @@ static void w4a8_mega_moe_launch(
     }
     TORCH_CHECK(l1_ngroup >= 1 && l1_ngroup <= 4,
                 "W4A8_L1_NGROUP must be 1, 2, 3 or 4, got ", l1_ngroup);
+    TORCH_CHECK(!generic || l1_ngroup == 1, "W4A8 generic BM64 requires W4A8_L1_NGROUP=1");
     const int l1_n_tiles = (2 * intermediate_hidden) / 512;
     TORCH_CHECK(l1_n_tiles % l1_ngroup == 0,
                 "W4A8_L1_NGROUP=", l1_ngroup, " needs 2*IH/512 divisible, got ",
@@ -534,6 +607,11 @@ static void w4a8_mega_moe_launch(
         const auto& sf2 = *l2_weights_sf_div16;
         TORCH_CHECK(sf1.is_cuda() && sf2.is_cuda(),
                     "pre-divided weight scales must be CUDA tensors");
+        if (generic) {
+            TORCH_CHECK(sf1.device() == y.device() && sf2.device() == y.device() &&
+                            sf1.is_contiguous() && sf2.is_contiguous(),
+                        "W4A8 generic BM64: pre-divided scales must be contiguous and on the output device");
+        }
         TORCH_CHECK(sf1.scalar_type() == torch::kFloat32 &&
                     sf2.scalar_type() == torch::kFloat32,
                     "pre-divided weight scales must be FP32");
@@ -597,8 +675,8 @@ static void w4a8_mega_moe_launch(
 
     int pre_e = 0, pre_p = 0;
     w4a8_prepull_from_env(&pre_e, &pre_p, num_tokens, plan.grid,
-                          num_experts_per_rank, shape_v41_any, num_ranks, l1_ngroup);
-    // Pre-pull is available for both shapes. Shape/grid dependent upper
+                          num_experts_per_rank, shape_v41_any, num_ranks, l1_ngroup, generic);
+    // Pre-pull is available for all BM64 shapes. Shape/grid dependent upper
     // bounds are checked here because E/P are runtime kernel arguments.
     if (pre_e > 0) {
         TORCH_CHECK(pre_e <= num_experts_per_rank,
@@ -622,10 +700,10 @@ static void w4a8_mega_moe_launch(
         launch_logged = true;
         printf("[HOST] W4A8 launch BM=64 BN=512 grid=%d cus=%d ctas/cu=%d ndisp=%d "
                "epi=%d warps=4/4 pin=4 pipe=2/2 smem=%zu rank=%d tokens=%d "
-               "expected_tok/e=%.2f l2_tail=%d spin_trap=%d l1_ngroup=%d prepull=%d/%d\n",
+               "expected_tok/e=%.2f l2_tail=%d spin_trap=%d l1_ngroup=%d prepull=%d/%d%s\n",
                plan.grid, plan.num_cus, plan.ctas_per_cu, ndisp, plan.grid - ndisp,
                smem_bytes, rank_idx, num_tokens, expected_tokens_per_expert,
-               preempt_tail, spin_trap, l1_ngroup, pre_e, pre_p);
+               preempt_tail, spin_trap, l1_ngroup, pre_e, pre_p, generic ? " generic=1" : "");
         fflush(stdout);
     }
 
@@ -653,24 +731,22 @@ static void w4a8_mega_moe_launch(
     W4A8BlockSpan* block_span_ptr = block_timer
         ? reinterpret_cast<W4A8BlockSpan*>(span_buf.data_ptr()) : nullptr;
 
-    // Only (shape, NGROUP) is specialized: 2 V4.1 + 3 V4.2 instances.
     // Every grid participant must be resident before any software barrier.
     int occ = 0;
     const int needed_ctas_per_cu = plan.ctas_per_cu;
+    auto check_occupancy = [&](const void* kernel) {
+        const hipError_t error = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ, kernel, 4 * kWarpSize, smem_bytes);
+        TORCH_CHECK(error == hipSuccess, "W4A8 occupancy query failed: ", hipGetErrorString(error));
+        TORCH_CHECK(occ >= needed_ctas_per_cu,
+                    "W4A8: grid_sync needs ", needed_ctas_per_cu, " resident CTAs/CU for grid=",
+                    plan.grid, " on ", plan.num_cus, " CUs, but only ", occ, " fit");
+    };
 #define BMZ_W4A8_LAUNCH(TOPK, H, IH, NGROUP)                                     \
     do {                                                                         \
         auto kernel = mega_moe_w4a8_kernel_bm64<                                 \
             TOPK, H, IH, 64, 4, 4, 2, 2, 512, 4, kW4A8L2PreemptTail, 0, NGROUP, kW4A8Watchdog>; \
-        const hipError_t occupancy_error =                                       \
-            hipOccupancyMaxActiveBlocksPerMultiprocessor(                        \
-                &occ, reinterpret_cast<const void*>(kernel), 4 * 64, smem_bytes); \
-        TORCH_CHECK(occupancy_error == hipSuccess,                               \
-                    "W4A8 occupancy query failed: ",                            \
-                    hipGetErrorString(occupancy_error));                         \
-        TORCH_CHECK(occ >= needed_ctas_per_cu,                                   \
-                    "W4A8: grid_sync needs ", needed_ctas_per_cu,                \
-                    " resident CTAs/CU for grid=", plan.grid,                    \
-                    " on ", plan.num_cus, " CUs, but only ", occ, " fit");       \
+        check_occupancy(reinterpret_cast<const void*>(kernel));                  \
         kernel<<<plan.grid, 4 * 64, smem_bytes, stream>>>(                        \
             reinterpret_cast<hip_bfloat16*>(y.data_ptr()),                        \
             reinterpret_cast<const uint8_t*>(l1_weights.data_ptr()),              \
@@ -681,7 +757,20 @@ static void w4a8_mega_moe_launch(
             gemm_time_cap, block_span_ptr, expert_tokens_ptr, pre_e, pre_p, ndisp, w4a8_cached_control_enabled()); \
     } while (0)
 
-    if (shape_v41) {
+    if (generic) {
+        auto kernel = mega_moe_w4a8_kernel_bm64_generic<false>;
+        check_occupancy(reinterpret_cast<const void*>(kernel));
+        kernel<<<plan.grid, 4 * kWarpSize, smem_bytes, stream>>>(
+            reinterpret_cast<hip_bfloat16*>(y.data_ptr()),
+            static_cast<const uint8_t*>(l1_weights.data_ptr()),
+            static_cast<const uint8_t*>(l2_weights.data_ptr()),
+            l1_sf_ptr, l2_sf_ptr, sym_buf_ptr, local_buf_ptr, d_signal_ptrs,
+            rank_idx, num_experts_per_rank, num_ranks, num_tokens, num_max_tokens_per_rank,
+            activation_clamp, fast_math, gemm_time_ptr, gemm_time_cap, block_span_ptr,
+            expert_tokens_ptr, pre_e, pre_p, ndisp, w4a8_cached_control_enabled(),
+            static_cast<uint32_t>(hidden), static_cast<uint32_t>(intermediate_hidden),
+            static_cast<uint32_t>(num_topk), nullptr, nullptr, 0);
+    } else if (shape_v41) {
         if (l1_ngroup == 3) { BMZ_W4A8_LAUNCH(6, 5120, 2304, 3); }
         else { BMZ_W4A8_LAUNCH(6, 5120, 2304, 1); }
     } else if (shape_v41_dspark) {
@@ -831,8 +920,25 @@ static pybind11::dict get_w4a8_control_layout(
     return d;
 }
 
+} // namespace deep_gemm::mega::w4a8
+
+#include "mega_moe_w4a8_hang_fix.cuh"
+
+namespace deep_gemm::mega::w4a8 {
+
 void register_w4a8_bindings(pybind11::module& m) {
     register_w4a8_hang_fix_bindings(m);
+    m.def("get_hip_device_pci_bus_id", []() -> std::string {
+        int device = 0;
+        const auto device_error = hipGetDevice(&device);
+        TORCH_CHECK(device_error == hipSuccess, "W4A8 hipGetDevice failed: ",
+                    hipGetErrorString(device_error));
+        char pci_bus_id[32];
+        const auto pci_error = hipDeviceGetPCIBusId(pci_bus_id, sizeof(pci_bus_id), device);
+        TORCH_CHECK(pci_error == hipSuccess, "W4A8 hipDeviceGetPCIBusId failed: ",
+                    hipGetErrorString(pci_error));
+        return pci_bus_id;
+    });
     m.def("get_w4a8_build_config", []() {
         pybind11::dict d;
         d["l1_opt"] = DG_W4A8_L1_OPT;

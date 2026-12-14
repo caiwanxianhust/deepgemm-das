@@ -3,10 +3,9 @@
 
 """Communication regression without DeepEP or a second fused-kernel oracle.
 
-Sparse W4 weights select input feature 0 in both linears. All SwiGLU
-channels are identical, so INT8 requantization reconstructs that scalar.
-An independent torch formula predicts every output channel using distinct
-expert/channel scales. Dense random-weight coverage lives in the EP test.
+Sparse W4 weights let an independent torch formula predict every output.
+The generic case reads the last input wave and uses multiple INT8 groups
+with distinct scales. Dense random-weight coverage lives in the EP test.
 
 Example (16 gfx938 GPUs):
   PYTHONPATH=$PWD python3 op_test/test_mega_moe_w4a8_comm_sync.py \
@@ -40,7 +39,7 @@ def scales(experts, hidden):
 
 def make_payload(rank, nr, epr, hidden, topk, capacity, iteration, routing,
                  token_count=None, activation_clamp=10.0, activation_scale=1.0,
-                 signed_input=False):
+                 signed_input=False, a2_groups=None):
     mode = ("balanced", "hot", "empty_dest", "uneven")[iteration % 4]
     if routing != "cycle":
         mode = routing
@@ -56,6 +55,10 @@ def make_payload(rank, nr, epr, hidden, topk, capacity, iteration, routing,
     if signed_input:
         x[1::2, 0].neg_()
     x[:, -1] = 1.0  # Per-token quantization scale is exactly 1/127.
+    if a2_groups is not None:
+        x[:, -2] = 0.25 + ((torch.arange(n, device=device) + rank + iteration) % 16) / 64
+        if signed_input:
+            x[::2, -2].neg_()
     route = torch.arange(n * topk, device=device).view(n, topk)
     if mode == "random":
         ids = torch.rand((n, nr * epr), device=device).topk(topk, dim=1).indices
@@ -69,16 +72,31 @@ def make_payload(rank, nr, epr, hidden, topk, capacity, iteration, routing,
                + (iteration % 3))
     weights = (weights / weights.sum()).expand(n, topk).contiguous()
     expected = torch.zeros((n, hidden), dtype=torch.float32, device=device)
-    x0 = torch.round(x[:, 0].float() * 127.0) / 127.0
+    input_columns = [0] if a2_groups is None else [0, hidden - 2]
+    x_quant = torch.round(x[:, input_columns].float() * 127.0) / 127.0
     for k in range(topk):
-        gate, up, down = scales(ids[:, k], hidden)
-        gate = (x0 * (gate * activation_scale)).to(torch.bfloat16).float()
-        up = (x0 * (up * activation_scale)).to(torch.bfloat16).float()
-        gate = gate.clamp(max=activation_clamp)
-        up = up.clamp(-activation_clamp, activation_clamp)
-        act = F.silu(gate) * up
+        gate_scale, up_scale, down = scales(ids[:, k], hidden)
+        gate = x_quant * (gate_scale[:, None] * activation_scale)
+        up = x_quant * (up_scale[:, None] * activation_scale)
+        if a2_groups is None:
+            gate = gate.to(torch.bfloat16).float()
+            up = up.to(torch.bfloat16).float()
+        act = F.silu(gate.clamp(max=activation_clamp)) * up.clamp(
+            -activation_clamp, activation_clamp)
+        result = act[:, 0]
+        if a2_groups is not None:
+            sf = act.abs().clamp_min(1e-10) / 127.0
+            quant = (act / sf).round().clamp(-127, 127)
+            acc = 16.0 * quant[:, 0]
+            previous = sf[:, 0]
+            for group in range(1, a2_groups):
+                index = group % 2
+                current = sf[:, index]
+                acc = (acc * (previous / current)).round() + 16.0 * quant[:, index]
+                previous = current
+            result = acc * previous / 16.0
         # Each expert output is BF16 before top-k FP32 accumulation.
-        expert_out = (act.unsqueeze(-1) * down).to(torch.bfloat16).float()
+        expert_out = (result.unsqueeze(-1) * down).to(torch.bfloat16).float()
         expected += weights[:, k:k + 1] * expert_out
     return mode, x, ids, weights, expected.to(torch.bfloat16)
 
@@ -107,8 +125,13 @@ def worker(rank, args):
     delay_rng = random.Random(args.seed + rank * 100003)
     dist.init_process_group("nccl", rank=rank, world_size=args.ranks,
                             timeout=timedelta(seconds=180))
-    hidden, ih, topk, epr = ((5120, 2304, 6, 48) if args.shape == "v41"
-                              else (6144, 2048, 8, 16))
+    if args.shape == "generic":
+        hidden, ih, topk, epr = args.hidden, args.intermediate, args.topk, args.local_experts
+    elif args.shape == "v41":
+        hidden, ih, topk, epr = 5120, 2304, 6, 48
+    else:
+        hidden, ih, topk, epr = 6144, 2048, 8, 16
+    a2_groups = ih // 256 if args.shape == "generic" else None
     ndisp = (32, 48, 64)[rank % 3] if args.mixed_ndisp else args.ndisp
     os.environ["W4A8_NDISP"] = str(ndisp)
     os.environ["W4A8_SPIN_TRAP"] = str(args.spin_trap)
@@ -119,9 +142,18 @@ def worker(rank, args):
     elif args.prepull == "on":
         os.environ["W4A8_L1_PREPULL_EXPERTS"] = "2"
         os.environ["W4A8_L1_PULL_SMS"] = "16"
-    else:
+    elif args.prepull == "auto":
         os.environ.pop("W4A8_L1_PREPULL_EXPERTS", None)
         os.environ.pop("W4A8_L1_PULL_SMS", None)
+    nr_experts = args.ranks * epr
+    if a2_groups is not None:
+        try:
+            mega.get_symm_buffer_for_mega_moe(
+                dist.group.WORLD, nr_experts, args.tokens, topk, 1792, ih, mode="w4a8")
+        except (RuntimeError, ValueError) as exc:
+            assert "512" in str(exc), str(exc)
+        else:
+            raise AssertionError("H=1792 was accepted by the W4A8 allocator")
     experts = torch.arange(rank * epr, (rank + 1) * epr, device="cuda")
     gate, up, down = scales(experts, hidden)
     gate = gate * args.activation_scale
@@ -130,11 +162,18 @@ def worker(rank, args):
     w2 = torch.zeros((epr, hidden, ih), device="cuda", dtype=torch.int8)
     w1[:, :, 0] = 1
     w2[:, :, 0] = 1
+    if a2_groups is not None:
+        for begin in range(256, ih, 512):
+            for offset in (0, ih):
+                rows = slice(offset + begin, offset + begin + 256)
+                w1[:, rows, 0] = 0
+                w1[:, rows, hidden - 2] = 1
+        w2[:, :, ::256] = 1
     sf1 = torch.cat((gate[:, None].expand(-1, ih), up[:, None].expand(-1, ih)), 1).contiguous()
     l1, l2 = mega.transform_weights_for_mega_moe((w1, sf1), (w2, down), mode="w4a8")
     del w1, w2
     sym = mega.get_symm_buffer_for_mega_moe(
-        dist.group.WORLD, nr_experts := args.ranks * epr, args.tokens,
+        dist.group.WORLD, nr_experts, args.tokens,
         topk, hidden, ih, mode="w4a8")
     # Invalid limits must fail before any rank enters the device protocol.
     empty_y = torch.empty((0, hidden), dtype=torch.bfloat16, device="cuda")
@@ -160,7 +199,8 @@ def worker(rank, args):
     for first in range(0, args.iterations, args.batch):
         batch = [make_payload(rank, args.ranks, epr, hidden, topk, args.tokens, i, args.routing,
                               args.token_counts[rank] if args.token_counts else None,
-                              activation_clamp, args.activation_scale, args.signed_input)
+                              activation_clamp, args.activation_scale, args.signed_input,
+                              a2_groups)
                  for i in range(first, min(first + args.batch, args.iterations))]
         outputs = [torch.full_like(p[-1], float("nan")) for p in batch]
         torch.cuda.synchronize()
@@ -184,11 +224,14 @@ def worker(rank, args):
                 print(f"[sync-test] FAIL rank={rank} iteration={index} mode={mode} "
                       f"max_abs={error.max().item()}", flush=True)
             ok = ok and close
-        try:
-            assert_workspace_clean(sym, args.ranks, epr)
-        except AssertionError:
-            print(f"[sync-test] FAIL rank={rank}: workspace not clean", flush=True)
-            ok = False
+        # Hang-fix clears a slot before its next use. Repeated launches in
+        # each batch exercise that cleanup through the numerical oracle.
+        if sym._w4a8_hang_fix is None:
+            try:
+                assert_workspace_clean(sym, args.ranks, epr)
+            except AssertionError:
+                print(f"[sync-test] FAIL rank={rank}: workspace not clean", flush=True)
+                ok = False
         flag = torch.tensor([int(ok)], device="cuda", dtype=torch.int32)
         dist.all_reduce(flag, op=dist.ReduceOp.MIN)
         assert flag.item() == 1, "communication regression failed"
@@ -209,14 +252,18 @@ def worker(rank, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ranks", type=int, default=16)
-    parser.add_argument("--shape", choices=("v41", "v42"), default="v42")
+    parser.add_argument("--shape", choices=("v41", "v42", "generic"), default="v42")
+    parser.add_argument("--hidden", type=int)
+    parser.add_argument("--intermediate", type=int)
+    parser.add_argument("--topk", type=int)
+    parser.add_argument("--local-experts", type=int)
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--iterations", type=int, default=32)
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--ndisp", type=int, choices=(32, 48, 64), default=48)
     parser.add_argument("--mixed-ndisp", action="store_true")
-    parser.add_argument("--spin-trap", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--prepull", choices=("auto", "off", "on"), default="auto")
+    parser.add_argument("--spin-trap", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--prepull", choices=("auto", "off", "on", "env"), default="auto")
     parser.add_argument("--routing", choices=("cycle", "random", "balanced", "hot", "empty_dest", "uneven"), default="cycle")
     parser.add_argument("--token-counts", help="comma-separated input counts; each <= --tokens capacity")
     parser.add_argument("--launch-skew-ms", type=float, default=0.0)
@@ -231,6 +278,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.ranks < 2 or min(args.tokens, args.iterations, args.batch) <= 0:
         parser.error("ranks >= 2 and positive tokens/iterations/batch required")
+    shape_args = (args.hidden, args.intermediate, args.topk, args.local_experts)
+    if args.shape == "generic":
+        if any(n is None or n <= 0 for n in shape_args):
+            parser.error("generic requires --hidden, --intermediate, --topk and --local-experts")
+        if args.routing in ("cycle", "empty_dest") and args.topk > (args.ranks - 1) * args.local_experts:
+            parser.error("not enough experts to route distinct slots in the empty-destination case")
+    elif any(n is not None for n in shape_args):
+        parser.error("custom shape parameters require --shape generic")
     if args.launch_skew_ms < 0:
         parser.error("launch skew must be nonnegative")
     if args.activation_clamp is not None and not args.activation_clamp >= 0:

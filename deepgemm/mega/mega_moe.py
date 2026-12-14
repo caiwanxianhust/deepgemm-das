@@ -15,7 +15,11 @@ The implementation follows the SM90 MegaMoE single-kernel flow, with:
   - DeepEP warp_reduce for 64-lane reductions
 """
 
+from collections import OrderedDict
 import os
+from pathlib import Path
+from weakref import ReferenceType, ref
+
 import torch
 import torch.distributed as dist
 from types import SimpleNamespace
@@ -114,6 +118,53 @@ def _require_fabric_support() -> None:
             "fabric peer-memory support. Rebuild and reinstall the wheel; "
             "the installed _C extension has no fabric buffer bindings."
         )
+
+
+def _get_kfd_hive_id(pci_bus_id: str) -> int:
+    topology = Path("/sys/class/kfd/kfd/topology/nodes")
+    for path in topology.glob("*/properties"):
+        properties = dict(line.split(maxsplit=1) for line in path.read_text().splitlines() if line)
+        if properties.get("gfx_target_version", "0") == "0":
+            continue
+        location = int(properties["location_id"])
+        bdf = (f"{int(properties['domain']):04x}:{location >> 8:02x}:"
+               f"{(location >> 3) & 0x1f:02x}.{location & 7}")
+        if bdf == pci_bus_id:
+            return int(properties["hive_id"])
+    raise RuntimeError(f"no GPU at PCI {pci_bus_id} in {topology}")
+
+
+def _validate_w4a8_ipc_hive(group: dist.ProcessGroup) -> None:
+    pci_bus_id, hive_id, error = "unknown", None, None
+    try:
+        if not hasattr(_C, "get_hip_device_pci_bus_id"):
+            raise RuntimeError("rebuild the MegaMoE extension to enable the hive check")
+        pci_bus_id = _C.get_hip_device_pci_bus_id().lower()
+        hive_id = _get_kfd_hive_id(pci_bus_id)
+        if hive_id <= 0:
+            error = "KFD reports no HSL hive"
+    except (OSError, KeyError, RuntimeError, ValueError) as exc:
+        error = str(exc)
+
+    # Share lookup failures before any rank starts exchanging IPC handles.
+    peers = [None] * group.size()
+    dist.all_gather_object(peers, (pci_bus_id, hive_id, error), group)
+    if any(error is not None for _, _, error in peers):
+        reason = "Could not verify HSL hive membership for every EP rank"
+    elif len({hive for _, hive, _ in peers}) != 1:
+        reason = "Cross-hive HIP IPC can stall the rank barrier during remote atomics"
+    else:
+        return
+
+    details = ", ".join(
+        f"EP rank {rank} PCI {pci} hive_id={hive if hive is not None else 'unknown'}"
+        + (f" ({error})" if error is not None else "")
+        for rank, (pci, hive, error) in enumerate(peers)
+    )
+    raise RuntimeError(
+        "W4A8 MegaMoE HIP IPC requires all EP ranks to use HCU devices in the same HSL hive. "
+        f"{reason}. {details}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -407,28 +458,28 @@ class SymmBuffer:
         use_fabric = peer_memory_mode == _PEER_MEMORY_FABRIC
         if mode not in ("w8a8", "w4a8", "wfp4a8"):
             raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
-        if mode in ("w4a8", "wfp4a8"):
-            if mode == "wfp4a8":
-                get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_wfp4a8_mega_moe", None)
-                if get_symm_buffer_size is None or not hasattr(_C, "wfp4a8_mega_moe"):
-                    raise RuntimeError(
-                        "WFP4A8 MegaMoE is not in this build. Rebuild without "
-                        "DG_MEGA_BUILD_WFP4A8=0."
-                    )
-            else:
-                get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe", None)
-                if get_symm_buffer_size is None:
-                    raise RuntimeError(
-                        "W4A8 MegaMoE is not in this build. Rebuild without "
-                        "DG_MEGA_BUILD_W4A8=0."
-                    )
-            supported = (hidden, intermediate_hidden) in ((5120, 2304), (6144, 2048))
-            if not supported:
+        if mode == "wfp4a8":
+            get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_wfp4a8_mega_moe", None)
+            if get_symm_buffer_size is None or not hasattr(_C, "wfp4a8_mega_moe"):
+                raise RuntimeError(
+                    "WFP4A8 MegaMoE is not in this build. Rebuild without "
+                    "DG_MEGA_BUILD_WFP4A8=0."
+                )
+            if (hidden, intermediate_hidden) not in ((5120, 2304), (6144, 2048)):
                 raise ValueError(
-                    f"{mode.upper()} MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
+                    "WFP4A8 MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
                     "and (hidden=6144, intermediate_hidden=2048), got "
                     f"{hidden}/{intermediate_hidden}"
                 )
+        elif mode == "w4a8":
+            get_symm_buffer_size = getattr(_C, "get_symm_buffer_size_for_w4a8_mega_moe", None)
+            if get_symm_buffer_size is None:
+                raise RuntimeError(
+                    "W4A8 MegaMoE is not in this build. Rebuild without "
+                    "DG_MEGA_BUILD_W4A8=0."
+                )
+            if not use_fabric and not _w4a8_hang_fix_slot and group.size() > 1:
+                _validate_w4a8_ipc_hive(group)
 
         self.mode = mode
         # Framework-side W4A8/WFP4A8 entry points read ``quant_mode`` on the buffer.
@@ -439,9 +490,6 @@ class SymmBuffer:
         self.num_topk = num_topk
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
-        # Keep the weight packer (which has no capacity argument) aligned with
-        # this buffer before it makes its own pair32/w6 decision.
-        set_megamoe_w8a8_decode_opt_max_tokens(num_max_tokens_per_rank)
         self.cuda_graph_max_tokens_per_rank = int(
             cuda_graph_max_tokens_per_rank
             if cuda_graph_max_tokens_per_rank is not None
@@ -454,16 +502,20 @@ class SymmBuffer:
         # buffer; decode=False allocates exactly what the unified LL/HT flow
         # needs.  DG_MEGA_DECODE_MAX_CAP is only an advisory warning bound; it
         # does not switch backends after the weights have been packed.
-        self.decode = decode_enabled_for_config(
-            num_experts=num_experts,
-            num_max_tokens_per_rank=num_max_tokens_per_rank,
-            num_topk=num_topk,
-            hidden=hidden,
-            intermediate_hidden=intermediate_hidden,
-            num_ranks=group.size(),
-        )
-        if self.decode:
-            _warn_decode_capacity(num_max_tokens_per_rank)
+        self.decode = False
+        if mode == "w8a8":
+            # Match the weight packer's pair32/w6 decision to this buffer.
+            set_megamoe_w8a8_decode_opt_max_tokens(num_max_tokens_per_rank)
+            self.decode = decode_enabled_for_config(
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=intermediate_hidden,
+                num_ranks=group.size(),
+            )
+            if self.decode:
+                _warn_decode_capacity(num_max_tokens_per_rank)
 
         # On gfx938 with W4A8 MLS enabled, allocate only the compact 2-slot P2P
         # ring + single-buffered local work pool (skipping the legacy 5.5 GB
@@ -1075,33 +1127,31 @@ if _MEGA_TOPK_STATS_DIR:
     _atexit.register(_flush_topk_stats_at_exit)
 
 
-_W4A8_SF_DIV16_CACHE: dict = {}
-_W4A8_SF_DIV16_KEYS: list = []
+_W4A8_SF_DIV16_CACHE: OrderedDict[
+    tuple, tuple[ReferenceType[torch.Tensor], torch.Tensor]
+] = OrderedDict()
 
 
 def _w4a8_sf_div16(sf: torch.Tensor) -> torch.Tensor:
-    """``sf / 16`` built once per weight tensor.
+    """Cache the W4A8 /16 scale for its source Tensor and version.
 
-    The W4A8 kernel stores with DIV_ACC16=false, so it consumes /16 scales. The
-    host used to rebuild those two tensors (2 elementwise kernels + 2
-    allocations) on every launch; the weights only change at init, so cache them
-    here instead. Keyed on the storage pointer + version counter so an in-place
-    update of the caller's tensor still refreshes the copy. The cache holds a
-    few entries (l1 and l2 scales are requested alternately, so a single slot
-    would thrash and never hit).
+    The allocator can reuse the address for a different weight tensor after
+    the first one is released. Keep a weak reference to check the owner without
+    extending its lifetime. Inference weights are treated as immutable.
     """
     ver = -1 if sf.is_inference() else sf._version
     key = (sf.data_ptr(), ver, tuple(sf.shape), sf.dtype)
     cached = _W4A8_SF_DIV16_CACHE.get(key)
-    if cached is not None:
+    if cached is not None and cached[0]() is sf:
         if os.environ.get("DG_SF_DIV16_LOG") == "1":
             print(f"[sf_div16] HIT  ptr={key[0]:#x} ver={key[1]}", flush=True)
-        return cached
+        return cached[1]
+
     div = (sf / 16.0).contiguous()
-    _W4A8_SF_DIV16_CACHE[key] = div
-    _W4A8_SF_DIV16_KEYS.append(key)
-    while len(_W4A8_SF_DIV16_KEYS) > 4:
-        _W4A8_SF_DIV16_CACHE.pop(_W4A8_SF_DIV16_KEYS.pop(0), None)
+    _W4A8_SF_DIV16_CACHE.pop(key, None)
+    _W4A8_SF_DIV16_CACHE[key] = (ref(sf), div)
+    if len(_W4A8_SF_DIV16_CACHE) > 4:
+        _W4A8_SF_DIV16_CACHE.popitem(last=False)
     if os.environ.get("DG_SF_DIV16_LOG") == "1":
         print(f"[sf_div16] MISS ptr={key[0]:#x} ver={key[1]}", flush=True)
     return div
@@ -1168,6 +1218,11 @@ def _w4a8_mega_moe(
     actual local T<=96 (including zero); otherwise BM64. Buffer capacity
     does not affect this choice. W4A8_BM=16/32/64 overrides the heuristic;
     16/32 support this H/IH/topk with grid=64/dispatch=2 and per-token scales.
+    Other models with H and IH multiples of 512 use the generic BM64 kernel,
+    with groups of 256 activation channels. On the tuned gfx938 launch,
+    W4A8_HANG_FIX=1 selects pre-pull defaults for Step5 and Hy4 by local
+    token count. Explicit W4A8_L1_PREPULL_EXPERTS and W4A8_L1_PULL_SMS
+    override those defaults.
     Grid, NGROUP and pre-pull overrides apply only to BM64. W4A8_L1_LAYOUT
     defaults to tile256 (all BMs); plain is also supported for BM16/32 and
     requires weights AND scales from transform_weights_for_mega_moe(tile256=False).
@@ -1237,10 +1292,14 @@ def _w4a8_mega_moe(
             "transform_weights_for_mega_moe(mode='w4a8')"
         )
 
+    if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
+        raise ValueError("W4A8 launch must match the buffer physical expert count and top-k")
+    if (y.dim() != 2 or y.size(1) != sym_buffer.hidden or
+            l2_weights.size(2) * 2 != sym_buffer.intermediate_hidden):
+        raise ValueError("W4A8 launch dimensions must match the buffer hidden and intermediate sizes")
+
     hang_fix = getattr(sym_buffer, "_w4a8_hang_fix", None)
     if hang_fix is not None:
-        if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
-            raise ValueError("W4A8_HANG_FIX launch must match the buffer expert/topk configuration")
         hang_fix.launch(y, l1_weights, l2_weights,
                         _w4a8_sf_div16(l1_weights_sf), _w4a8_sf_div16(l2_weights_sf),
                         activation_clamp, fast_math)
@@ -1495,7 +1554,8 @@ def mega_moe_preprocess(
 
     Args:
       x_bf16:       input [num_tokens, hidden] BF16
-      topk_idx:     [num_tokens, topk] int64 or int32
+      topk_idx:     [num_tokens, topk] int64 or int32. W4A8 takes rank-major
+                    physical expert IDs, distinct within each token, with -1 for an empty slot.
       topk_weights: [num_tokens, topk] float32 or bfloat16
       sym_buffer:   SymmBuffer (HIP IPC symmetric buffer)
       num_tokens:   number of tokens to process

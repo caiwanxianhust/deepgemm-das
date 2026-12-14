@@ -5,9 +5,11 @@
 
 // Separate host/device entry for the opt-in W4A8_HANG_FIX path. No changes to
 // the default launcher's BM, NGROUP, occupancy or synchronization policy.
-#include "kernels/w4a8/mega_moe_kernel_hang_fix_w4a8_bm64.cuh"
+#include "kernels/w4a8/mega_moe_kernel_w4a8_bm64_generic.cuh"
 
 namespace deep_gemm::mega::w4a8 {
+
+constexpr auto kHangFixMaxRanks = std::extent_v<decltype(W4A8HangFixMailbox::peers)>;
 
 __global__ void w4a8_hang_fix_prepare_kernel(
     uint8_t* sym, uint8_t* local, W4A8HangFixMailbox* box,
@@ -101,8 +103,8 @@ static void w4a8_hang_fix_check_stream(hipStream_t stream) {
 
 static void w4a8_hang_fix_init(torch::Tensor mailbox, torch::Tensor words,
                                const std::vector<uint64_t>& peers) {
-    TORCH_CHECK(peers.size() == 4 || peers.size() == 8 || peers.size() == 16,
-                "W4A8_HANG_FIX supports EP4/EP8/EP16");
+    TORCH_CHECK(!peers.empty() && peers.size() <= kHangFixMaxRanks,
+                "W4A8_HANG_FIX requires 1..", kHangFixMaxRanks, " peer mailboxes");
     w4a8_hang_fix_check_tensor(mailbox, words);
     TORCH_CHECK(mailbox.scalar_type() == torch::kInt8 &&
                 mailbox.numel() >= sizeof(W4A8HangFixMailbox) &&
@@ -117,11 +119,31 @@ static void w4a8_hang_fix_init(torch::Tensor mailbox, torch::Tensor words,
     w4a8_hang_fix_check(hipMemcpy(mailbox.data_ptr(), &box, sizeof(box), hipMemcpyHostToDevice));
 }
 
+static void w4a8_hang_fix_check_generic_config(int ranks, int epr, int capacity,
+                                               int topk, int hidden, int ih) {
+    TORCH_CHECK(ranks > 0 && ranks <= static_cast<int>(kHangFixMaxRanks),
+                "W4A8_HANG_FIX supports up to ", kHangFixMaxRanks, " ranks");
+    TORCH_CHECK(epr > 0 && epr <= kWarpSize * kW4A8ExpertsPerLaneCap,
+                "W4A8_HANG_FIX: invalid expert count per rank: ", epr);
+    TORCH_CHECK(w4a8_validate_config(ranks, ranks * epr, capacity, topk, hidden, ih) ==
+                    W4A8Shape::generic,
+                "W4A8 generic hang-fix requires a generic BM64 configuration");
+}
+
 static void w4a8_hang_fix_prepare(torch::Tensor sym, torch::Tensor local,
     torch::Tensor mailbox, uint64_t epoch, int ranks, int capacity,
-    int experts_per_rank, int topk, int hidden, int intermediate_hidden) {
+    int experts_per_rank, int topk, int hidden, int intermediate_hidden, bool generic) {
     TORCH_CHECK(epoch > 0 && capacity > 0, "invalid hang-fix epoch/capacity");
-    w4a8_hang_fix_check_config(ranks, experts_per_rank, topk, hidden, intermediate_hidden);
+    if (generic) {
+        TORCH_CHECK(sym.scalar_type() == torch::kInt8 && local.scalar_type() == torch::kInt8 &&
+                    mailbox.scalar_type() == torch::kInt8 &&
+                    mailbox.numel() >= sizeof(W4A8HangFixMailbox),
+                    "invalid generic hang-fix buffer storage");
+        w4a8_hang_fix_check_generic_config(
+            ranks, experts_per_rank, capacity, topk, hidden, intermediate_hidden);
+    } else {
+        w4a8_hang_fix_check_config(ranks, experts_per_rank, topk, hidden, intermediate_hidden);
+    }
     w4a8_hang_fix_check_tensor(sym, local);
     w4a8_hang_fix_check_tensor(mailbox, local);
     w4a8_hang_fix_check_buffers(sym, local, ranks, experts_per_rank, capacity,
@@ -135,6 +157,99 @@ static void w4a8_hang_fix_prepare(torch::Tensor sym, torch::Tensor local,
     w4a8_hang_fix_check(hipGetLastError());
 }
 
+static std::pair<int, int> w4a8_hang_fix_generic_prepull(
+    const W4A8GridPlan& plan, int ndisp, int tokens, int ranks, int epr,
+    int topk, int hidden, int ih) {
+    // The measured launch uses 64 CUs on gfx938 with 192 CTAs and NDISP=48.
+    if (plan.grid != 192 || plan.num_cus != 64 || ndisp != 48 ||
+        ih != 1536 || tokens < 768 || tokens > 8192 ||
+        std::strncmp(at::cuda::getCurrentDeviceProperties()->gcnArchName, "gfx938", 6) != 0)
+        return {0, 0};
+
+    if (hidden == 4096 && topk == 8 && ranks == 8 && (epr == 44 || epr == 45)) {
+        // Step5: a shorter expert prefix starts the L1 overlap earlier on large batches.
+        if (tokens == 8192) return {2, 32};
+        if (tokens >= 3072) return {4, 32};
+        return {8, 32};
+    }
+    if (hidden == 1536 && topk == 16) {
+        // Hy4: the larger tail benefits from a wider pull group in prefill.
+        if (ranks == 8 && epr == 64) {
+            if (tokens >= 3072) return {8, 44};
+            if (tokens >= 1536) return {16, 44};
+            return {32, 32};
+        }
+        if (ranks == 4 && epr == 128 && tokens >= 3072)
+            return {16, 44};
+    }
+    return {0, 0};
+}
+
+static void w4a8_hang_fix_launch_generic(
+    const torch::Tensor& y, const torch::Tensor& w1, const torch::Tensor& w2,
+    const torch::Tensor& sf1, const torch::Tensor& sf2, const torch::Tensor& sym,
+    const torch::Tensor& local, const torch::Tensor& mailbox, const torch::Tensor& words,
+    uint64_t epoch, int rank, int ranks, int capacity, int topk, int hidden, int ih,
+    int epr, float clamp, bool fast_math) {
+    const char* layout = std::getenv("W4A8_L1_LAYOUT");
+    TORCH_CHECK(!layout || !layout[0] || std::string(layout) == "tile256",
+                "W4A8 generic hang-fix requires W4A8_L1_LAYOUT=tile256");
+    TORCH_CHECK(w4a8_env_int("W4A8_BM", 64) == 64 &&
+                w4a8_env_int("W4A8_L1_NGROUP", 1) == 1 &&
+                w4a8_cached_control_enabled() && w4a8_env_int("W4A8_BLOCK_TIMER", 0) == 0 &&
+                w4a8_env_int("W4A8_SPIN_TRAP", 0) == 0,
+                "W4A8 generic hang-fix requires BM64/NGROUP=1/cached control, timers off");
+    const auto plan = w4a8_grid_plan();
+    const int ndisp = w4a8_num_dispatch_sms();
+    TORCH_CHECK(ndisp > 0 && ndisp < plan.grid,
+                "W4A8_NDISP must satisfy 0 < ndisp < grid, got ", ndisp, "/", plan.grid);
+
+    int pre_e = 0, pre_p = 0;
+    const int tokens = static_cast<int>(y.size(0));
+    const auto default_prepull =
+        w4a8_hang_fix_generic_prepull(plan, ndisp, tokens, ranks, epr, topk, hidden, ih);
+    w4a8_prepull_from_env(&pre_e, &pre_p, tokens, plan.grid, epr, false, ranks, 1, true,
+                         default_prepull);
+    TORCH_CHECK(pre_e <= epr && pre_p < ndisp,
+                "W4A8 generic hang-fix needs E <= experts/rank and P < W4A8_NDISP");
+
+    constexpr int threads = 4 * kWarpSize;
+    const size_t smem = align_u64(size_t(ranks) * epr * sizeof(uint32_t), 256);
+    const auto kernel = mega_moe_w4a8_kernel_bm64_generic<true>;
+    int occupancy = 0;
+    w4a8_hang_fix_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        &occupancy, reinterpret_cast<const void*>(kernel), threads, smem));
+    // Dispatch CTAs still rendezvous with one another. The other logical CTAs
+    // may be admitted in later waves because they never join that barrier.
+    const int resident = occupancy * plan.num_cus;
+    TORCH_CHECK(ndisp <= resident, "W4A8 generic hang-fix needs ", ndisp,
+                " resident dispatch CTAs, but only ", resident, " fit");
+    if (w4a8_env_int("W4A8_HOST_LOG", 0) == 1) {
+        printf("[HOST] W4A8 generic hang-fix grid=%d resident=%d ndisp=%d "
+               "epoch=%llu rank=%d tokens=%ld prepull=%d/%d\n",
+               plan.grid, resident, ndisp, static_cast<unsigned long long>(epoch),
+               rank, static_cast<long>(y.size(0)), pre_e, pre_p);
+        fflush(stdout);
+    }
+
+    auto stream = at::cuda::getCurrentCUDAStream().stream();
+    w4a8_hang_fix_check_stream(stream);
+    auto* sym_ptr = static_cast<uint8_t*>(sym.data_ptr());
+    kernel<<<plan.grid, threads, smem, stream>>>(
+        reinterpret_cast<hip_bfloat16*>(y.data_ptr()),
+        static_cast<const uint8_t*>(w1.data_ptr()), static_cast<const uint8_t*>(w2.data_ptr()),
+        sf1.data_ptr<float>(), sf2.data_ptr<float>(), sym_ptr, static_cast<uint8_t*>(local.data_ptr()),
+        get_peer_signal_ptrs(sym_ptr, ranks), rank, epr, ranks, y.size(0), capacity,
+        clamp, fast_math, nullptr, 0, nullptr, nullptr,
+        pre_e, pre_p, ndisp, true, hidden, ih, topk,
+        reinterpret_cast<uint32_t*>(words.data_ptr()),
+        reinterpret_cast<W4A8HangFixMailbox*>(mailbox.data_ptr()), epoch);
+    w4a8_hang_fix_check(hipGetLastError());
+    if (w4a8_env_int("W4A8_HOST_SYNC", 0) != 0)
+        w4a8_hang_fix_check(hipStreamSynchronize(stream));
+}
+
+template <bool kGeneric>
 static void w4a8_hang_fix_launch(torch::Tensor y, torch::Tensor w1, torch::Tensor w2,
     torch::Tensor sf1_div16, torch::Tensor sf2_div16, torch::Tensor sym,
     torch::Tensor local, torch::Tensor mailbox, torch::Tensor words,
@@ -151,7 +266,17 @@ static void w4a8_hang_fix_launch(torch::Tensor y, torch::Tensor w1, torch::Tenso
     const int hidden = y.size(1);
     const int ih = w2.size(2) * 2;
     const int epr = w1.size(0);
-    const bool v42 = w4a8_hang_fix_check_config(ranks, epr, topk, hidden, ih);
+    bool v42 = false;
+    if constexpr (kGeneric) {
+        TORCH_CHECK(clamp >= 0.0f, "activation_clamp must be >= 0");
+        w4a8_hang_fix_check_generic_config(ranks, epr, capacity, topk, hidden, ih);
+        TORCH_CHECK(mailbox.scalar_type() == torch::kInt8 &&
+                    mailbox.numel() >= sizeof(W4A8HangFixMailbox) &&
+                    words.scalar_type() == torch::kInt32 && words.numel() == kW4A8HangFixWords,
+                    "invalid hang-fix control storage");
+    } else {
+        v42 = w4a8_hang_fix_check_config(ranks, epr, topk, hidden, ih);
+    }
     TORCH_CHECK(w1.sizes() == torch::IntArrayRef({epr, 2 * ih, hidden / 2}) &&
                 w2.sizes() == torch::IntArrayRef({epr, hidden, ih / 2}),
                 "W4A8_HANG_FIX weight dimensions do not match the model");
@@ -159,6 +284,11 @@ static void w4a8_hang_fix_launch(torch::Tensor y, torch::Tensor w1, torch::Tenso
                 sf2_div16.scalar_type() == torch::kFloat32 && sf2_div16.numel() == epr * hidden,
                 "W4A8_HANG_FIX requires pre-divided FP32 per-channel scales");
     w4a8_hang_fix_check_buffers(sym, local, ranks, epr, capacity, topk, hidden, ih);
+    if constexpr (kGeneric) {
+        w4a8_hang_fix_launch_generic(y, w1, w2, sf1_div16, sf2_div16, sym, local, mailbox,
+            words, epoch, rank, ranks, capacity, topk, hidden, ih, epr, clamp, fast_math);
+        return;
+    }
     // Keep the existing EP4/EP8 policy. EP16 follows the original launcher's
     // CU-based grid and shape-dependent NGROUP/prepull policy.
     const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -225,8 +355,14 @@ static void register_w4a8_hang_fix_bindings(pybind11::module& m) {
     m.def("w4a8_hang_fix_context_size", []() { return sizeof(W4A8HangFixMailbox); });
     m.def("w4a8_hang_fix_control_words", []() { return uint32_t(kW4A8HangFixWords); });
     m.def("w4a8_hang_fix_init", &w4a8_hang_fix_init);
-    m.def("w4a8_hang_fix_prepare", &w4a8_hang_fix_prepare);
-    m.def("w4a8_mega_moe_hang_fix", &w4a8_hang_fix_launch,
+    namespace py = pybind11;
+    m.def("w4a8_hang_fix_prepare", &w4a8_hang_fix_prepare,
+          py::arg("sym"), py::arg("local"), py::arg("mailbox"), py::arg("epoch"),
+          py::arg("ranks"), py::arg("capacity"), py::arg("experts_per_rank"), py::arg("topk"),
+          py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("generic") = false);
+    m.def("w4a8_mega_moe_hang_fix_generic", &w4a8_hang_fix_launch<true>,
+          pybind11::call_guard<pybind11::gil_scoped_release>());
+    m.def("w4a8_mega_moe_hang_fix", &w4a8_hang_fix_launch<false>,
           pybind11::call_guard<pybind11::gil_scoped_release>());
 }
 

@@ -19,6 +19,7 @@ Golden matches the HCU W4A8 HIPC branches in sglang-das/layers/moe/ep_moe:
 
 MegaMoE includes mega_moe_preprocess + fp8_mega_moe(mode="w4a8"). Its
 execution mode follows the golden unless BENCH_FUSED_CUDAGRAPH is explicit.
+With W4A8_HANG_FIX=1 the fused test defaults to eager.
 The input RNG order, CLI/token sweep, warmup/iteration sampling, out-of-window
 barriers, CSV fields, supported shapes, correctness checks and dumps
 use the existing test driver. This measures the MoE operator chain, not the
@@ -39,9 +40,9 @@ Env:
     W4A8_TOKEN_MODE             full | decode | prefill | default | specific
     W4A8_LOCAL_TOKENS           specific 模式的 per-rank token，逗号分隔
     W4A8_NUM_RANKS              CLI 未传 ranks 时的默认值 (4)
-    W4A8_H / W4A8_IH            5120 / 2304 或 6144 / 2048
-    DG_LOCAL_EXPERTS            每 rank expert 数 (48；新形状用 16)
-    DG_NUM_TOPK                 topk (6；新形状用 8)
+    W4A8_H / W4A8_IH            模型 H / IH (默认 5120 / 2304)
+    DG_LOCAL_EXPERTS            每 rank 物理专家数 (默认 48)
+    DG_NUM_TOPK                 topk (默认 6)
     DG_TEST_HOT_RANKS           热点目的 rank 列表，逗号分隔；保持原合并权重分布
     DG_TEST_HOT_RATIO           热点接收量目标倍数 (1.75)，校验实测在 1.5..2.0
     DG_TEST_SEED_OFFSET         每轮随机种子偏移 (0)
@@ -1025,11 +1026,12 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     fused_iters = int(os.environ.get("FUSED_ITERS", str(iters)))
     barrier_fn = dist.barrier if BENCH_ITER_BARRIER else None
     t_ref, combine_ref, gold_tag = None, None, "none"
-    fused_use_graph = (
-        BENCH_FUSED_CUDAGRAPH if BENCH_FUSED_CUDAGRAPH is not None
-        else (BENCH_REF_CUDAGRAPH_NORMAL if tokens_local >= NORMAL_MODE_TOKEN_THRESHOLD
-              else BENCH_REF_CUDAGRAPH_LL)
-    )
+    fused_use_graph = BENCH_FUSED_CUDAGRAPH
+    if fused_use_graph is None:
+        fused_use_graph = os.environ.get("W4A8_HANG_FIX", "0") != "1" and (
+            BENCH_REF_CUDAGRAPH_NORMAL if tokens_local >= NORMAL_MODE_TOKEN_THRESHOLD
+            else BENCH_REF_CUDAGRAPH_LL
+        )
 
     # Diagnostic: allocate the fused SymmBuffer before the DeepEP golden, so
     # the fused path does not reuse memory freed by buffer.destroy().
@@ -1238,12 +1240,6 @@ def test_w4a8_low_latency_ep(num_ranks: int, local_tokens: int = 64):
     intermediate_size = int(os.environ.get("W4A8_IH", "2304"))
     local_experts = int(os.environ.get("DG_LOCAL_EXPERTS", "48"))
     top_k = int(os.environ.get("DG_NUM_TOPK", "6"))
-    if (hidden_size, intermediate_size, top_k) not in (
-            (5120, 2304, 6), (5120, 2304, 3), (6144, 2048, 8)):
-        raise SystemExit(
-            f"deepgemm W4A8 supports (H, IH, topk) = (5120, 2304, 6) and "
-            f"(6144, 2048, 8), got {hidden_size}/{intermediate_size}/{top_k}"
-        )
     num_experts = num_ranks * local_experts
     mp.spawn(
         ep_per_rank,
