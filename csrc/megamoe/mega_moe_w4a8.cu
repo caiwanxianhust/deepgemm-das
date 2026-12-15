@@ -182,18 +182,25 @@ static void init_dbug_level_from_env() {}
 
 enum class W4A8Shape { v41, v41_dspark, v42, generic };
 
-static W4A8Shape w4a8_shape(int hidden, int intermediate_hidden, int topk) {
-    if (hidden == 5120 && intermediate_hidden == 2304) {
-        if (topk == 6) return W4A8Shape::v41;
-        if (topk == 3) return W4A8Shape::v41_dspark;
+// MLS is selected before this dispatcher. The regular kernels take runtime
+// EP sizes. Only the dedicated hang-fix variants specialize the topology.
+static W4A8Shape w4a8_shape(int hidden, int ih, int topk, int ranks, int epr, bool hang_fix) {
+    if (hidden == 5120 && ih == 2304) {
+        if (topk == 6 && (!hang_fix ||
+                (ranks == 4 && epr == 48) ||
+                (ranks == 8 && (epr == 48 || epr == 52 || epr == 56)) ||
+                (ranks == 16 && epr == 24)))
+            return W4A8Shape::v41;
+        if (topk == 3 && !hang_fix) return W4A8Shape::v41_dspark;
     }
-    if (hidden == 6144 && intermediate_hidden == 2048 && topk == 8)
+    if (hidden == 6144 && ih == 2048 && topk == 8 &&
+            (!hang_fix || (ranks == 16 && (epr == 16 || epr == 17))))
         return W4A8Shape::v42;
     return W4A8Shape::generic;
 }
 
 static W4A8Shape w4a8_validate_config(int ranks, int experts, int capacity, int topk,
-                                      int hidden, int intermediate_hidden) {
+                                      int hidden, int intermediate_hidden, bool hang_fix = false) {
     TORCH_CHECK(ranks > 0 && ranks <= kMaxRanks, "W4A8: num_ranks must be in [1, ", kMaxRanks, "]");
     TORCH_CHECK(experts > 0 && experts % ranks == 0,
                 "W4A8: physical num_experts must be positive and divisible by num_ranks");
@@ -204,7 +211,7 @@ static W4A8Shape w4a8_validate_config(int ranks, int experts, int capacity, int 
     TORCH_CHECK(capacity > 0, "W4A8: num_max_tokens_per_rank must be positive");
     TORCH_CHECK(topk > 0 && topk <= kWarpSize, "W4A8: num_topk must be in [1, ", kWarpSize, "]");
 
-    const auto shape = w4a8_shape(hidden, intermediate_hidden, topk);
+    const auto shape = w4a8_shape(hidden, intermediate_hidden, topk, ranks, experts_per_rank, hang_fix);
     if (shape == W4A8Shape::generic) {
         TORCH_CHECK(hidden > 0 && intermediate_hidden > 0 &&
                         hidden % 512 == 0 && intermediate_hidden % 512 == 0,
@@ -928,6 +935,13 @@ namespace deep_gemm::mega::w4a8 {
 
 void register_w4a8_bindings(pybind11::module& m) {
     register_w4a8_hang_fix_bindings(m);
+    m.def("w4a8_uses_generic", [](int ranks, int experts, int capacity, int topk,
+                                  int hidden, int ih, bool hang_fix) {
+        TORCH_CHECK(!hang_fix || ranks <= static_cast<int>(kHangFixMaxRanks),
+                    "W4A8_HANG_FIX supports up to ", kHangFixMaxRanks, " ranks");
+        return w4a8_validate_config(ranks, experts, capacity, topk, hidden, ih, hang_fix) ==
+               W4A8Shape::generic;
+    });
     m.def("get_hip_device_pci_bus_id", []() -> std::string {
         int device = 0;
         const auto device_error = hipGetDevice(&device);

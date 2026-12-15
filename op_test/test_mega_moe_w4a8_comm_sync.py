@@ -138,7 +138,6 @@ def worker(rank, args):
         hidden, ih, topk, epr = 5120, 2304, 6, 48
     else:
         hidden, ih, topk, epr = 6144, 2048, 8, 16
-    a2_groups = ih // 256 if args.shape == "generic" else None
     ndisp = (32, 48, 64)[rank % 3] if args.mixed_ndisp else args.ndisp
     os.environ["W4A8_NDISP"] = str(ndisp)
     os.environ["W4A8_SPIN_TRAP"] = str(args.spin_trap)
@@ -157,6 +156,11 @@ def worker(rank, args):
     dist.init_process_group("nccl", rank=rank, world_size=args.ranks,
                             timeout=timedelta(seconds=180))
     nr_experts = args.ranks * epr
+    sym = mega.get_symm_buffer_for_mega_moe(
+        dist.group.WORLD, nr_experts, args.tokens, topk, hidden, ih, mode="w4a8")
+    # The same shape can use MLS, a dedicated kernel, or generic BM64
+    # depending on the EP group and selected execution mode.
+    a2_groups = ih // 256 if sym._w4a8_generic else None
     if a2_groups is not None:
         try:
             mega.get_symm_buffer_for_mega_moe(
@@ -182,14 +186,12 @@ def worker(rank, args):
         w2[:, :, ::256] = 1
     sf1 = torch.cat((gate[:, None].expand(-1, ih), up[:, None].expand(-1, ih)), 1).contiguous()
     l1, l2 = mega.transform_weights_for_mega_moe(
-        (w1, sf1), (w2, down), mode="w4a8", num_topk=topk)
+        (w1, sf1), (w2, down), mode="w4a8", num_topk=topk,
+        num_ranks=args.ranks, num_max_tokens_per_rank=args.tokens)
     del w1, w2
-    sym = mega.get_symm_buffer_for_mega_moe(
-        dist.group.WORLD, nr_experts, args.tokens,
-        topk, hidden, ih, mode="w4a8")
-    if rank == 0:
-        print(f"[sync-test] mls={sym._w4a8_mls is not None} "
-              f"hang_fix={sym._w4a8_hang_fix is not None} weight_ndim={l1[0].dim()}", flush=True)
+    print(f"[sync-test] rank={rank} mls={sym._w4a8_mls is not None} "
+          f"hang_fix={sym._w4a8_hang_fix is not None} weight_ndim={l1[0].dim()} "
+          f"generic={sym._w4a8_generic}", flush=True)
     # Invalid limits must fail before any rank enters the device protocol.
     empty_y = torch.empty((0, hidden), dtype=torch.bfloat16, device="cuda")
     try:

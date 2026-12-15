@@ -389,8 +389,18 @@ def w4a8_mls_build_enabled(tile256: bool = True) -> bool:
     return True
 
 
-def _w4a8_mls_shape_supported(hidden: int, intermediate_hidden: int, num_topk: Optional[int]) -> bool:
-    # Existing weight-only callers do not supply top-k. Preserve their MLS layout.
+def _w4a8_mls_layout_supported(
+    hidden: int, intermediate_hidden: int, num_topk: Optional[int],
+    local_experts: int, num_ranks: Optional[int], capacity: Optional[int],
+) -> bool:
+    # Weight-only callers may lack routing information. Check every known
+    # constraint without assuming that the global process group is the EP group.
+    if not 1 <= local_experts <= 128:
+        return False
+    if num_ranks is not None and not (1 <= num_ranks <= 32 and local_experts * num_ranks <= 1024):
+        return False
+    if capacity is not None and not 1 <= capacity <= 131072:
+        return False
     if (hidden, intermediate_hidden) == (5120, 2304):
         return num_topk is None or num_topk in (3, 6)
     if (hidden, intermediate_hidden) == (6144, 2048):
@@ -408,16 +418,12 @@ def w4a8_mls_enabled_for_config(
 ) -> bool:
     if not w4a8_mls_build_enabled(tile256=True):
         return False
-    if not _w4a8_mls_shape_supported(int(hidden), int(intermediate_hidden), int(num_topk)):
+    if num_ranks <= 0 or num_experts % num_ranks:
         return False
-    if not (1 <= num_ranks <= 32 and num_experts > 0 and num_experts % num_ranks == 0):
-        return False
-    epr = num_experts // num_ranks
-    if not (1 <= epr <= 128 and num_experts <= 1024):
-        return False
-    if not (1 <= num_max_tokens_per_rank <= 131072):
-        return False
-    return True
+    return _w4a8_mls_layout_supported(
+        int(hidden), int(intermediate_hidden), int(num_topk),
+        num_experts // num_ranks, num_ranks, num_max_tokens_per_rank,
+    )
 
 
 class SymmBuffer:
@@ -430,11 +436,10 @@ class SymmBuffer:
     HIP IPC is the default; DG_MEGA_PEER_MEMORY=rpc selects HIP fabric
     handles for supernode runs. Both transports use uncached device memory.
 
-    W4A8_HANG_FIX=1, set on all ranks before construction, selects a separate
-    experimental BM64 entry for H5120/IH2304/topk6 EP4 (48), EP8 (48, 52, or 56),
-    or EP16 (24 experts/rank), and H6144/IH2048/topk8 EP16 (16 or 17 experts/rank).
-    It uses two complete workspaces and eager execution on one stream; graph
-    capture is unsupported. Unset/0 keeps the existing production entry.
+    W4A8 selects MLS first when enabled and supported. Otherwise the requested
+    mode (regular or W4A8_HANG_FIX=1) uses its specialized kernels first and
+    falls back to generic BM64 for compatible shapes and EP configurations.
+    Hang-fix uses two workspaces and requires eager execution on one stream.
     """
 
     def __init__(
@@ -454,6 +459,7 @@ class SymmBuffer:
     ):
         self._w4a8_hang_fix = None
         self._w4a8_mls = None
+        self._w4a8_generic = False
         _require_mega_support(mode)
         if not _is_hip_backend():
             raise RuntimeError("deepgemm.mega is the HIP/HCU MegaMoE package")
@@ -483,8 +489,6 @@ class SymmBuffer:
                     "W4A8 MegaMoE is not in this build. Rebuild without "
                     "DG_MEGA_BUILD_W4A8=0."
                 )
-            if not use_fabric and not _w4a8_hang_fix_slot and group.size() > 1:
-                _validate_w4a8_ipc_hive(group)
 
         self.mode = mode
         # Framework-side W4A8/WFP4A8 entry points read ``quant_mode`` on the buffer.
@@ -540,6 +544,21 @@ class SymmBuffer:
             from ._w4a8_mls import W4A8Mls
             self._w4a8_mls = W4A8Mls(self, _C, peer_memory_mode)
             return
+
+        # Keep the selected backend for the lifetime of the buffer. The native
+        # dispatcher also validates dimensions before we exchange IPC handles.
+        use_hang_fix = False
+        if mode == "w4a8" and not _w4a8_hang_fix_slot:
+            hang_fix = os.environ.get("W4A8_HANG_FIX", "0")
+            if hang_fix not in ("0", "1"):
+                raise ValueError("W4A8_HANG_FIX must be 0 or 1")
+            use_hang_fix = hang_fix == "1"
+            self._w4a8_generic = _C.w4a8_uses_generic(
+                group.size(), num_experts, num_max_tokens_per_rank, num_topk,
+                hidden, intermediate_hidden, use_hang_fix,
+            )
+            if self._w4a8_generic and not use_fabric and group.size() > 1:
+                _validate_w4a8_ipc_hive(group)
 
         # 1. Compute buffer sizes
         #    ipc_bytes: uncached for P2P regions
@@ -654,15 +673,9 @@ class SymmBuffer:
             self.l1_output = None
             self.l2_output = None
 
-        # Capture the opt-in once per buffer; never switch workspace lifetime
-        # in the middle of a run. Internal slots use the unchanged allocator.
-        if mode == "w4a8" and not _w4a8_hang_fix_slot:
-            hang_fix = os.environ.get("W4A8_HANG_FIX", "0")
-            if hang_fix not in ("0", "1"):
-                raise ValueError("W4A8_HANG_FIX must be 0 or 1")
-            if hang_fix == "1":
-                from ._w4a8_hang_fix import W4A8HangFix
-                self._w4a8_hang_fix = W4A8HangFix(self, _C)
+        if use_hang_fix:
+            from ._w4a8_hang_fix import W4A8HangFix
+            self._w4a8_hang_fix = W4A8HangFix(self, _C)
 
     def destroy(self):
         mls = getattr(self, "_w4a8_mls", None)
@@ -948,6 +961,8 @@ def transform_weights_for_mega_moe(
     tile256: bool = True,
     *,
     num_topk: Optional[int] = None,
+    num_ranks: Optional[int] = None,
+    num_max_tokens_per_rank: Optional[int] = None,
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
 
@@ -968,10 +983,11 @@ def transform_weights_for_mega_moe(
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
       l2_weights: [E, hidden, ih] FP8/INT8, bare or ``(weight, scale)`` tuple.
 
-    For W4A8, pass the buffer's ``num_topk`` to select between MLS and
-    HIPC N32 when both use the same weight dimensions. In particular,
-    H=6144 and IH=2048 use MLS only for top-8. Omitting ``num_topk``
-    preserves the original shape-only packing for existing callers.
+    For W4A8, pass the buffer's ``num_topk``, EP group size (``num_ranks``)
+    and ``num_max_tokens_per_rank`` so packing checks the same MLS limits as
+    allocation. Weight dimensions alone cannot distinguish e.g. top-4 from
+    top-8 at H=6144 and IH=2048. Existing weight-only calls keep their
+    shape-based selection when the optional routing information is omitted.
 
     WFP4A8 on gfx938 defaults to BF8 Packed8 for V4.1 and V4.2 with TILE256.
     Two trailing singleton dimensions identify the format.
@@ -993,7 +1009,9 @@ def transform_weights_for_mega_moe(
                 l2_w, l2_sf = packed[1]
                 hidden, ih = l2_w.size(1), l1_w.size(1) // 2
                 if (
-                    _w4a8_mls_shape_supported(hidden, ih, num_topk)
+                    _w4a8_mls_layout_supported(
+                        hidden, ih, num_topk, l1_w.size(0), num_ranks, num_max_tokens_per_rank)
+                    and l1_w.size(0) == l2_w.size(0)
                     and l1_w.size(1) == 2 * ih
                     and l1_w.size(2) * 2 == hidden
                     and l2_w.size(2) * 2 == ih
@@ -1293,7 +1311,7 @@ def _w4a8_mega_moe(
         raise RuntimeError(
             "5D U1_OFFSET_BIN W4A8 weights were packed for W4A8 MLS, but this "
             "SymmBuffer was built for the legacy HIPC N32 path. Make sure "
-            "num_topk / DG_W4A8_MLS / W4A8_BM / set_megamoe_w4a8_mls_max_tokens match "
+            "the top-k, EP size, capacity and MLS settings match "
             "between transform_weights_for_mega_moe and SymmBuffer creation."
         )
     if l1_weights.dim() != 3 or l2_weights.dim() != 3:

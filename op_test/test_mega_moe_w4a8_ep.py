@@ -1004,6 +1004,7 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     # --- fused weights: tile256 gate/up + HIPC N32 pack (deepgemm.mega) ---
     l1_fused, l2_fused = megamoe.transform_weights_for_mega_moe(
         (w13_u4, w13_scale), (w2_u4, w2_scale), mode="w4a8", num_topk=top_k,
+        num_ranks=num_ranks, num_max_tokens_per_rank=tokens_local,
     )
 
     # --- golden weights: plain gate/up layout, HIPC scale /16 prepared later ---

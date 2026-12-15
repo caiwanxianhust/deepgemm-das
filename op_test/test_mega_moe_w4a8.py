@@ -125,7 +125,8 @@ def test(rank_idx, num_ranks, num_experts, num_topk, tokens, hidden, intermediat
     ).mul_(0.02).add_(0.001)
 
     l1_weights, l2_weights = megamoe.transform_weights_for_mega_moe(
-        (w13_u4, w13_scale), (w2_u4, w2_scale), mode="w4a8"
+        (w13_u4, w13_scale), (w2_u4, w2_scale), mode="w4a8", num_topk=num_topk,
+        num_ranks=num_ranks, num_max_tokens_per_rank=tokens_local,
     )
     del w13_u4, w2_u4, w13_scale, w2_scale
     torch.cuda.empty_cache()

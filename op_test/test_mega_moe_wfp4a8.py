@@ -195,7 +195,8 @@ def worker(rank_idx, args):
         )
 
     l1_weights, l2_weights = megamoe.transform_weights_for_mega_moe(
-        (w13_codes, w13_scale), (w2_codes, w2_scale), mode=mode
+        (w13_codes, w13_scale), (w2_codes, w2_scale), mode=mode, num_topk=topk,
+        num_ranks=args.num_ranks, num_max_tokens_per_rank=t_local,
     )
     del w13_codes, w2_codes, w13_scale, w2_scale
     torch.cuda.empty_cache()

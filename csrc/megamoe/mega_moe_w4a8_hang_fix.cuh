@@ -59,19 +59,12 @@ static int w4a8_hang_fix_env(const char* name, int fallback) {
 
 static bool w4a8_hang_fix_check_config(int ranks, int experts_per_rank,
                                       int topk, int hidden, int ih) {
-    const bool v41 = hidden == 5120 && ih == 2304 && topk == 6 &&
-        ((ranks == 4 && experts_per_rank == 48) ||
-         (ranks == 8 && (experts_per_rank == 48 || experts_per_rank == 52 ||
-                         experts_per_rank == 56)) ||
-         (ranks == 16 && experts_per_rank == 24));
-    const bool v42 = ranks == 16 &&
-        (experts_per_rank == 16 || experts_per_rank == 17) &&
-        hidden == 6144 && ih == 2048 && topk == 8;
-    TORCH_CHECK(v41 || v42,
+    const auto shape = w4a8_shape(hidden, ih, topk, ranks, experts_per_rank, true);
+    TORCH_CHECK(shape == W4A8Shape::v41 || shape == W4A8Shape::v42,
                 "W4A8_HANG_FIX supports H5120/IH2304/topk6 with EP4 48, "
                 "EP8 48, 52, or 56, or EP16 24 experts/rank, and "
                 "H6144/IH2048/topk8 with EP16 16 or 17 experts/rank");
-    return v42;
+    return shape == W4A8Shape::v42;
 }
 
 static void w4a8_hang_fix_check_buffers(const torch::Tensor& sym,
@@ -125,7 +118,7 @@ static void w4a8_hang_fix_check_generic_config(int ranks, int epr, int capacity,
                 "W4A8_HANG_FIX supports up to ", kHangFixMaxRanks, " ranks");
     TORCH_CHECK(epr > 0 && epr <= kWarpSize * kW4A8ExpertsPerLaneCap,
                 "W4A8_HANG_FIX: invalid expert count per rank: ", epr);
-    TORCH_CHECK(w4a8_validate_config(ranks, ranks * epr, capacity, topk, hidden, ih) ==
+    TORCH_CHECK(w4a8_validate_config(ranks, ranks * epr, capacity, topk, hidden, ih, true) ==
                     W4A8Shape::generic,
                 "W4A8 generic hang-fix requires a generic BM64 configuration");
 }
