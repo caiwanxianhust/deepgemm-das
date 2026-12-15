@@ -123,8 +123,6 @@ def worker(rank, args):
     torch.cuda.set_device(rank)
     torch.manual_seed(args.seed + rank)
     delay_rng = random.Random(args.seed + rank * 100003)
-    dist.init_process_group("nccl", rank=rank, world_size=args.ranks,
-                            timeout=timedelta(seconds=180))
     if args.shape == "generic":
         hidden, ih, topk, epr = args.hidden, args.intermediate, args.topk, args.local_experts
     elif args.shape == "v41":
@@ -145,6 +143,10 @@ def worker(rank, args):
     elif args.prepull == "auto":
         os.environ.pop("W4A8_L1_PREPULL_EXPERTS", None)
         os.environ.pop("W4A8_L1_PULL_SMS", None)
+    # ProcessGroupNCCL starts threads that read the process environment.
+    # Finish rank-local environment changes before starting those threads.
+    dist.init_process_group("nccl", rank=rank, world_size=args.ranks,
+                            timeout=timedelta(seconds=180))
     nr_experts = args.ranks * epr
     if a2_groups is not None:
         try:
