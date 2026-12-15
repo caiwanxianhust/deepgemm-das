@@ -131,7 +131,7 @@ def _get_kfd_hive_id(pci_bus_id: str) -> int:
                f"{(location >> 3) & 0x1f:02x}.{location & 7}")
         if bdf == pci_bus_id:
             return int(properties["hive_id"])
-    raise RuntimeError(f"no GPU at PCI {pci_bus_id} in {topology}")
+    raise RuntimeError(f"no HCU at PCI {pci_bus_id} in {topology}")
 
 
 def _validate_w4a8_ipc_hive(group: dist.ProcessGroup) -> None:
@@ -389,6 +389,15 @@ def w4a8_mls_build_enabled(tile256: bool = True) -> bool:
     return True
 
 
+def _w4a8_mls_shape_supported(hidden: int, intermediate_hidden: int, num_topk: Optional[int]) -> bool:
+    # Existing weight-only callers do not supply top-k. Preserve their MLS layout.
+    if (hidden, intermediate_hidden) == (5120, 2304):
+        return num_topk is None or num_topk in (3, 6)
+    if (hidden, intermediate_hidden) == (6144, 2048):
+        return num_topk is None or num_topk == 8
+    return False
+
+
 def w4a8_mls_enabled_for_config(
     num_experts: int,
     num_max_tokens_per_rank: int,
@@ -399,11 +408,7 @@ def w4a8_mls_enabled_for_config(
 ) -> bool:
     if not w4a8_mls_build_enabled(tile256=True):
         return False
-    if (int(hidden), int(intermediate_hidden), int(num_topk)) not in (
-        (5120, 2304, 6),
-        (5120, 2304, 3),
-        (6144, 2048, 8),
-    ):
+    if not _w4a8_mls_shape_supported(int(hidden), int(intermediate_hidden), int(num_topk)):
         return False
     if not (1 <= num_ranks <= 32 and num_experts > 0 and num_experts % num_ranks == 0):
         return False
@@ -941,12 +946,12 @@ def transform_weights_for_mega_moe(
     l2_weights,
     mode: str = "w8a8",
     tile256: bool = True,
+    *,
+    num_topk: Optional[int] = None,
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
 
-    Signature and return convention are unchanged.  Which BYTE LAYOUT is
-    produced is decided by the same env/capacity+shape predicate as the
-    SymmBuffer, so the caller stays unaware:
+    W8A8 uses the same environment, capacity and shape checks as SymmBuffer:
 
       decode selected (explicit MEGAMOE_W8A8_DECODE_OPT_ENABLE=1, or auto when the
         recorded capacity is <= threshold) and this model shape has a compiled
@@ -963,8 +968,10 @@ def transform_weights_for_mega_moe(
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
       l2_weights: [E, hidden, ih] FP8/INT8, bare or ``(weight, scale)`` tuple.
 
-    ``mode="w4a8"`` switches to the W4A8 pack (u4 -> HIPC N32, no Marlin w6)
-    and returns the same ``((w, sf), (w, sf))`` shape.
+    For W4A8, pass the buffer's ``num_topk`` to select between MLS and
+    HIPC N32 when both use the same weight dimensions. In particular,
+    H=6144 and IH=2048 use MLS only for top-8. Omitting ``num_topk``
+    preserves the original shape-only packing for existing callers.
 
     WFP4A8 on gfx938 defaults to BF8 Packed8 for V4.1 and V4.2 with TILE256.
     Two trailing singleton dimensions identify the format.
@@ -984,9 +991,12 @@ def transform_weights_for_mega_moe(
             ):
                 l1_w, l1_sf = packed[0]
                 l2_w, l2_sf = packed[1]
-                weight_shapes = (tuple(l1_w.shape[1:]), tuple(l2_w.shape[1:]))
+                hidden, ih = l2_w.size(1), l1_w.size(1) // 2
                 if (
-                    weight_shapes in (((4608, 2560), (5120, 1152)), ((4096, 3072), (6144, 1024)))
+                    _w4a8_mls_shape_supported(hidden, ih, num_topk)
+                    and l1_w.size(1) == 2 * ih
+                    and l1_w.size(2) * 2 == hidden
+                    and l2_w.size(2) * 2 == ih
                     and l1_w.is_cuda
                     and l2_w.device == l1_w.device
                     and l1_sf is not None
@@ -1283,7 +1293,7 @@ def _w4a8_mega_moe(
         raise RuntimeError(
             "5D U1_OFFSET_BIN W4A8 weights were packed for W4A8 MLS, but this "
             "SymmBuffer was built for the legacy HIPC N32 path. Make sure "
-            "DG_W4A8_MLS / W4A8_BM / set_megamoe_w4a8_mls_max_tokens match "
+            "num_topk / DG_W4A8_MLS / W4A8_BM / set_megamoe_w4a8_mls_max_tokens match "
             "between transform_weights_for_mega_moe and SymmBuffer creation."
         )
     if l1_weights.dim() != 3 or l2_weights.dim() != 3:

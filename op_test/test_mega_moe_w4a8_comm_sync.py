@@ -39,7 +39,7 @@ def scales(experts, hidden):
 
 def make_payload(rank, nr, epr, hidden, topk, capacity, iteration, routing,
                  token_count=None, activation_clamp=10.0, activation_scale=1.0,
-                 signed_input=False, a2_groups=None):
+                 signed_input=False, a2_groups=None, mls=False):
     mode = ("balanced", "hot", "empty_dest", "uneven")[iteration % 4]
     if routing != "cycle":
         mode = routing
@@ -78,7 +78,7 @@ def make_payload(rank, nr, epr, hidden, topk, capacity, iteration, routing,
         gate_scale, up_scale, down = scales(ids[:, k], hidden)
         gate = x_quant * (gate_scale[:, None] * activation_scale)
         up = x_quant * (up_scale[:, None] * activation_scale)
-        if a2_groups is None:
+        if a2_groups is None and not mls:
             gate = gate.to(torch.bfloat16).float()
             up = up.to(torch.bfloat16).float()
         act = F.silu(gate.clamp(max=activation_clamp)) * up.clamp(
@@ -95,8 +95,17 @@ def make_payload(rank, nr, epr, hidden, topk, capacity, iteration, routing,
                 acc = (acc * (previous / current)).round() + 16.0 * quant[:, index]
                 previous = current
             result = acc * previous / 16.0
-        # Each expert output is BF16 before top-k FP32 accumulation.
-        expert_out = (result.unsqueeze(-1) * down).to(torch.bfloat16).float()
+        if mls:
+            # MLS rounds after SwiGLU. These sparse weights produce a constant
+            # row, so its peak survives the subsequent row-wise INT8 quantization.
+            result = result.to(torch.bfloat16).float()
+            # Combine transports INT8 blocks with one scale per 256 columns.
+            blocks = (result[:, None] * down).reshape(n, hidden // 256, 256)
+            scale = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10) / 127.0
+            quant = (blocks / scale).round().clamp(-127, 127)
+            expert_out = (quant * scale).reshape(n, hidden)
+        else:
+            expert_out = (result[:, None] * down).to(torch.bfloat16).float()
         expected += weights[:, k:k + 1] * expert_out
     return mode, x, ids, weights, expected.to(torch.bfloat16)
 
@@ -172,11 +181,15 @@ def worker(rank, args):
                 w1[:, rows, hidden - 2] = 1
         w2[:, :, ::256] = 1
     sf1 = torch.cat((gate[:, None].expand(-1, ih), up[:, None].expand(-1, ih)), 1).contiguous()
-    l1, l2 = mega.transform_weights_for_mega_moe((w1, sf1), (w2, down), mode="w4a8")
+    l1, l2 = mega.transform_weights_for_mega_moe(
+        (w1, sf1), (w2, down), mode="w4a8", num_topk=topk)
     del w1, w2
     sym = mega.get_symm_buffer_for_mega_moe(
         dist.group.WORLD, nr_experts, args.tokens,
         topk, hidden, ih, mode="w4a8")
+    if rank == 0:
+        print(f"[sync-test] mls={sym._w4a8_mls is not None} "
+              f"hang_fix={sym._w4a8_hang_fix is not None} weight_ndim={l1[0].dim()}", flush=True)
     # Invalid limits must fail before any rank enters the device protocol.
     empty_y = torch.empty((0, hidden), dtype=torch.bfloat16, device="cuda")
     try:
@@ -202,7 +215,7 @@ def worker(rank, args):
         batch = [make_payload(rank, args.ranks, epr, hidden, topk, args.tokens, i, args.routing,
                               args.token_counts[rank] if args.token_counts else None,
                               activation_clamp, args.activation_scale, args.signed_input,
-                              a2_groups)
+                              a2_groups, mls=sym._w4a8_mls is not None)
                  for i in range(first, min(first + args.batch, args.iterations))]
         outputs = [torch.full_like(p[-1], float("nan")) for p in batch]
         torch.cuda.synchronize()
@@ -226,9 +239,9 @@ def worker(rank, args):
                 print(f"[sync-test] FAIL rank={rank} iteration={index} mode={mode} "
                       f"max_abs={error.max().item()}", flush=True)
             ok = ok and close
-        # Hang-fix clears a slot before its next use. Repeated launches in
-        # each batch exercise that cleanup through the numerical oracle.
-        if sym._w4a8_hang_fix is None:
+        # Only the legacy backend exposes this workspace layout. Repeated
+        # launches check slot reuse numerically for hang-fix and MLS.
+        if sym._w4a8_hang_fix is None and sym._w4a8_mls is None:
             try:
                 assert_workspace_clean(sym, args.ranks, epr)
             except AssertionError:

@@ -19,7 +19,7 @@ Golden matches the HCU W4A8 HIPC branches in sglang-das/layers/moe/ep_moe:
 
 MegaMoE includes mega_moe_preprocess + fp8_mega_moe(mode="w4a8"). Its
 execution mode follows the golden unless BENCH_FUSED_CUDAGRAPH is explicit.
-With W4A8_HANG_FIX=1 the fused test defaults to eager.
+The MLS and hang-fix backends default to eager execution.
 The input RNG order, CLI/token sweep, warmup/iteration sampling, out-of-window
 barriers, CSV fields, supported shapes, correctness checks and dumps
 use the existing test driver. This measures the MoE operator chain, not the
@@ -56,7 +56,7 @@ Env:
     W4A8_GOLDEN_REF             lightop（量化及 EP scatter/gather）
     BENCH_REF_CUDAGRAPH_LL      1（默认），decode golden 用 CUDA Graph
     BENCH_REF_CUDAGRAPH_NORMAL  0（默认），prefill golden 用 eager
-    BENCH_FUSED_CUDAGRAPH       默认随当前 golden；显式 0/1 可覆盖
+    BENCH_FUSED_CUDAGRAPH       MLS 和 hang-fix 默认 eager，其他路径随 golden，显式 0/1 可覆盖
     W4A8_PROFILE / W4A8_PROFILE_DIR / W4A8_PROFILE_RANKS / W4A8_PROFILE_ITERS
     DG_TEST_ATOL / DG_TEST_RTOL 0.1 / 0.2
     DG_TEST_DUMP                保存每 rank 的 y/输入，供 --compare 对拍
@@ -1003,7 +1003,7 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
 
     # --- fused weights: tile256 gate/up + HIPC N32 pack (deepgemm.mega) ---
     l1_fused, l2_fused = megamoe.transform_weights_for_mega_moe(
-        (w13_u4, w13_scale), (w2_u4, w2_scale), mode="w4a8",
+        (w13_u4, w13_scale), (w2_u4, w2_scale), mode="w4a8", num_topk=top_k,
     )
 
     # --- golden weights: plain gate/up layout, HIPC scale /16 prepared later ---
@@ -1026,12 +1026,6 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     fused_iters = int(os.environ.get("FUSED_ITERS", str(iters)))
     barrier_fn = dist.barrier if BENCH_ITER_BARRIER else None
     t_ref, combine_ref, gold_tag = None, None, "none"
-    fused_use_graph = BENCH_FUSED_CUDAGRAPH
-    if fused_use_graph is None:
-        fused_use_graph = os.environ.get("W4A8_HANG_FIX", "0") != "1" and (
-            BENCH_REF_CUDAGRAPH_NORMAL if tokens_local >= NORMAL_MODE_TOKEN_THRESHOLD
-            else BENCH_REF_CUDAGRAPH_LL
-        )
 
     # Diagnostic: allocate the fused SymmBuffer before the DeepEP golden, so
     # the fused path does not reuse memory freed by buffer.destroy().
@@ -1112,6 +1106,13 @@ def ep_per_rank(rank, num_ranks, num_experts, top_k, tokens, hidden_size,
         sym_buf = megamoe.get_symm_buffer_for_mega_moe(
             group, num_experts, tokens_local, top_k, hidden_size,
             intermediate_size, mode="w4a8",
+        )
+    fused_use_graph = BENCH_FUSED_CUDAGRAPH
+    if fused_use_graph is None:
+        eager_only = sym_buf._w4a8_mls is not None or sym_buf._w4a8_hang_fix is not None
+        fused_use_graph = not eager_only and (
+            BENCH_REF_CUDAGRAPH_NORMAL if tokens_local >= NORMAL_MODE_TOKEN_THRESHOLD
+            else BENCH_REF_CUDAGRAPH_LL
         )
     with hang_watchdog(sym_buf, rank, num_ranks, num_experts,
                        sym_buf.num_max_tokens_per_rank, top_k):
