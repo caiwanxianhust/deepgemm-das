@@ -198,6 +198,37 @@ __device__ static inline void rank_barrier(int** signal_buffers,
     }
 }
 
+// Posted-write epoch cross-rank barrier: replaces remote atomicSub_system RMW
+// with one release-scoped system store per peer and local acquire-load polling.
+__device__ static inline void rank_barrier_epoch(int** signal_buffers,
+                                                 const int rank_idx,
+                                                 const int num_ranks,
+                                                 const int barrier_id,
+                                                 const uint32_t epoch) {
+    const int thread_id = static_cast<int>(threadIdx.x);
+    const int slot = barrier_id * num_ranks;
+    auto* my_signals = reinterpret_cast<uint32_t*>(signal_buffers[rank_idx]);
+    __threadfence_system();
+
+    if (thread_id < num_ranks && thread_id != rank_idx) {
+        auto* peer_signals = reinterpret_cast<uint32_t*>(signal_buffers[thread_id]);
+        __hip_atomic_store(peer_signals + slot + rank_idx, epoch,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    while (true) {
+        int pending = 0;
+        if (thread_id < num_ranks && thread_id != rank_idx) {
+            const uint32_t seen = __hip_atomic_load(
+                my_signals + slot + thread_id, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            pending = (static_cast<uint32_t>(seen - epoch) < 0x80000000u) ? 0 : 1;
+        }
+        if (warp_reduce_max(pending) == 0)
+            break;
+        __builtin_amdgcn_s_sleep(1);
+    }
+}
+
 // ============================================================================
 // Local grid barrier using sense-reversal counter in workspace.
 // Replaces SM90's comm::grid_sync.

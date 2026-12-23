@@ -171,20 +171,22 @@ uint64_t get_ipc_buffer_total_bytes(
 // share these two helpers so the flag can only ever change the TOTAL size,
 // never the offset of any buffer used by the unified LL/HT kernels.
 __host__ __device__ static inline
+uint64_t get_decode_route_header_bytes(const uint32_t num_ranks) {
+    const uint64_t count_bytes = num_ranks <= 8
+        ? 64u : align_u64(static_cast<uint64_t>(num_ranks) * sizeof(uint32_t), 16);
+    const uint64_t delta_bytes = align_u64(static_cast<uint64_t>(num_ranks) * sizeof(int64_t), 16);
+    return count_bytes + delta_bytes;
+}
+
+__host__ __device__ static inline
 uint64_t get_decode_route_bytes(
     const uint32_t num_ranks, const uint32_t num_max_tokens_per_rank,
     const uint32_t num_topk, const bool decode_enabled) {
     if (!decode_enabled) return 0;
-    // For <=8 ranks this is byte-identical to the original fixed layout:
-    // [0,64) counts, [64,128) peer deltas, [128,..) route table.
-    // Generic decode keeps that shape for larger rank counts so the kernel can
-    // size both metadata regions from the runtime rank count.
-    const uint64_t count_bytes = num_ranks <= 8
-        ? 64u : align_u64(static_cast<uint64_t>(num_ranks) * sizeof(uint32_t), 16);
-    const uint64_t delta_bytes = align_u64(static_cast<uint64_t>(num_ranks) * sizeof(int64_t), 16);
+    const uint64_t header_bytes = get_decode_route_header_bytes(num_ranks);
     const uint64_t route_bytes = static_cast<uint64_t>(num_ranks) *
                                  num_max_tokens_per_rank * num_topk * sizeof(uint64_t);
-    return align_u64(count_bytes + delta_bytes + route_bytes, 16);
+    return align_u64(header_bytes + route_bytes, 16);
 }
 
 __host__ __device__ static inline

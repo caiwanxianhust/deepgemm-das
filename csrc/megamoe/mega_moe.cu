@@ -58,6 +58,7 @@
 #include "kernels/decode_phased/decode_kernel.cuh"
 #endif
 #include "kernels/mega_moe_preprocess.cuh"
+#include "core/wfp4a8_validation.h"
 
 namespace deep_gemm::mega::hcu {
 
@@ -2241,8 +2242,10 @@ static void mega_moe_preprocess_launch(
     int64_t rows,
     bool is_int8 = false) {
     mega_moe_check_arch();
-    TORCH_CHECK(x_bf16.dim() == 2, "x_bf16 must be 2D");
-    TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16, "x_bf16 must be BF16");
+    deep_gemm::mega::wfp4a8_common::validate_preprocess_tensors(
+        x_bf16, topk_idx, topk_weights,
+        out_fp8, out_scale, out_topk_idx, out_topk_weights,
+        rows);
     const int hidden = static_cast<int>(x_bf16.size(1));
     const int topk = static_cast<int>(topk_idx.size(1));
     const int n_rows = static_cast<int>(rows);
@@ -2314,6 +2317,11 @@ static int64_t get_hang_record_ptr() {
     return static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
 }
 
+// Core MegaMoE Tune registry bindings.
+namespace deep_gemm::mega {
+void register_core_bindings(pybind11::module& m);
+}
+
 // Each quantized implementation registers from its own translation unit.
 #if DG_MEGA_MEGAMOE_W4A8
 namespace deep_gemm::mega::w4a8 {
@@ -2329,10 +2337,15 @@ void register_w4a8_mls_bindings(pybind11::module& m);
 namespace deep_gemm::mega::wfp4a8 {
 void register_wfp4a8_bindings(pybind11::module& m);
 }
+namespace deep_gemm::mega::wfp4a8_decode {
+void register_wfp4a8_decode_bindings(pybind11::module& m);
+}
 #endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using namespace deep_gemm::mega::hcu;
+
+    deep_gemm::mega::register_core_bindings(m);
 
 #if DG_MEGA_MEGAMOE_W4A8
     deep_gemm::mega::w4a8::register_w4a8_bindings(m);
@@ -2342,6 +2355,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 #if DG_MEGA_MEGAMOE_WFP4A8
     deep_gemm::mega::wfp4a8::register_wfp4a8_bindings(m);
+    deep_gemm::mega::wfp4a8_decode::register_wfp4a8_decode_bindings(m);
 #endif
 
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
