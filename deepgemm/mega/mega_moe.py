@@ -161,7 +161,7 @@ def _require_fabric_support() -> None:
 #                              were already packed for the selected one.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
 #   MEGAMOE_W8A8_DECODE_INTERLEAVE=1
-#                              interleave V4.1 EPLB weights at load time.
+#                              interleave V4.1 weights at load time.
 #                              Requires fixed expert placement.
 #   MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1
 #                              store compact FP8 payloads in shape-preserving
@@ -183,6 +183,7 @@ _DECODE_PHASED_DEFAULT_THRESHOLD = 256
 _DECODE_PHASED_DEFAULT_MAX_CAP = 256
 _DECODE_PHASED_WARNED = set()
 _DECODE_INTERLEAVE = os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1"
+_DECODE_GROUPED = os.getenv("MEGAMOE_W8A8_DECODE_GROUPED", "1") != "0"
 _DECODE_COMPACT_CARRIER = os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1"
 # Capacity hint for APIs that run before a SymmBuffer exists (notably the
 # weight packer).  SymmBuffer also refreshes it, so late callers stay in sync.
@@ -1138,11 +1139,19 @@ def transform_weights_for_mega_moe(
     singleton layout tag. L2 uses ordinary w6.
 
     Setting ``MEGAMOE_W8A8_DECODE_INTERLEAVE=1`` before import
-    interleaves V4.1 EPLB weights across experts. This requires fixed placement.
-    Do not swap individual experts after packing. The uncompressed tensor
-    has shape [E, K/64, N/32, 4, 2, 16, 16] and preserves all FP8 bits.
-    When compact FP8 is enabled, layers outside the lossless palette
-    still use the interleaved 8-bit layout on that rank.
+    interleaves V4.1 weights across experts for any supported local expert
+    count. This requires fixed placement after packing.
+    Do not swap individual experts after packing. By default the encoder
+    checks both matrices for exact local FP8 tables. Matching layers use
+    [E, K/64, N/32, 8, 1, 16, 16] or [E, K/64, N/32, 1, 8, 16, 16]
+    (outside the six-bit palette) when adjacent K16 fragments need separate
+    tables. Otherwise the encoder uses striped K32 indices tagged
+    [8, 2, 8, 16] or [1, 16, 8, 16]. Both matrices use the same
+    layout. The forward pass reads only the first
+    17/32 of this storage and reconstructs the original bytes before MMAC.
+    Set ``MEGAMOE_W8A8_DECODE_GROUPED=0`` to skip this check and use the
+    regular interleaved format [E, K/64, N/32, 4, 2, 16, 16], also used
+    if either matrix fails. Six-bit eligibility is checked separately.
 
     Setting ``MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1`` before import lets FP8
     phased decode store a lossless compact payload inside the original pair32
@@ -1283,12 +1292,24 @@ def transform_weights_for_mega_moe(
         # their per-channel scales are packed as-is (NO granularity-8
         # interleave -- that is a w6-only convention).
         from deepgemm.group_gemm_weight_pack import pack_fp8_weight_pair32, pack_i8_weight_pair32
+        grouped = _try_grouped_decode(l1_weights, l2_weights) if fp8_weights else None
+        if grouped is not None:
+            # Keep the full parameter shape for the model loader. The compact
+            # view and original-byte view read the same signed indices.
+            compact = _DECODE_COMPACT_CARRIER and all(w.size(3) == 8 for w in grouped)
+            for w in grouped:
+                shape = (*w.shape[:-1], 12 if compact else 16)
+                w.untyped_storage()._deepgemm_decode_payload = (w.numel(), shape)
+            if l1_sf is None and l2_sf is None:
+                return grouped
+            return (grouped[0], l1_sf), (grouped[1], l2_sf)
+
         pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
         l1_packed = pack(l1_weights.contiguous().clone())
         l2_packed = pack(l2_weights.contiguous().clone())
         interleave_raw = fp8_weights and _DECODE_INTERLEAVE and _can_interleave_decode(l1_packed, l2_packed)
         if _DECODE_COMPACT_CARRIER and not is_int8:
-            compact_l1, compact_l2 = compact_fp8_decode_weights(l1_packed, l2_packed)
+            compact_l1, compact_l2 = _compact_pair32(l1_packed, l2_packed, interleave_raw)
             if compact_l1 is not l1_packed:
                 _store_compact_decode_payload(l1_packed, compact_l1)
                 _store_compact_decode_payload(l2_packed, compact_l2)
@@ -1319,11 +1340,40 @@ def transform_weights_for_mega_moe(
     return (l1_w6, l1_sf), (l2_w6, l2_sf)
 
 
+def _try_grouped_decode(l1: torch.Tensor, l2: torch.Tensor):
+    pack = getattr(_C, "_pack_grouped_decode", None)
+    if not (_DECODE_INTERLEAVE and _DECODE_GROUPED and pack is not None
+            and l1.device == l2.device and l1.dim() == l2.dim() and l1.dim() in (3, 7)
+            and 0 < l1.size(0) == l2.size(0) <= _DECODE_MAX_EXPERTS_PER_RANK
+            and all(w.dtype == torch.float8_e4m3fn and w.is_cuda and w.is_contiguous()
+                    and w.data_ptr() % 16 == 0 for w in (l1, l2))):
+        return None
+    if l1.dim() == 3:
+        if l1.shape[1:] != (4608, 5120) or l2.shape[1:] != (5120, 2304):
+            return None
+    elif not (_can_interleave_decode(l1, l2) and l1.size(3) == 2):
+        return None
+
+    def encode_pair(**options):
+        first = pack(l1, **options)
+        if first is None:
+            return None
+        second = pack(l2, **options)
+        return None if second is None else (first, second)
+
+    pair = encode_pair()
+    if pair is None:
+        # Adjacent K16 fragments can be valid separately but require
+        # different tables. Both projections must use the same layout.
+        pair = encode_pair(legacy=True)
+    return pair
+
+
 def _can_interleave_decode(l1: torch.Tensor, l2: torch.Tensor) -> bool:
     return (
         hasattr(_C, "_pack_interleaved_decode")
         and l1.dim() == l2.dim() == 7
-        and l1.shape[0] == l2.shape[0] and l1.shape[0] in (20, 52)
+        and l1.shape[0] == l2.shape[0] and 0 < l1.shape[0] <= _DECODE_MAX_EXPERTS_PER_RANK
         and l1.shape[1:3] == (80, 144) and l2.shape[1:3] == (36, 160)
         and l1.shape[3:] == l2.shape[3:]
         and l1.shape[3:] in ((2, 4, 16, 16), (4, 2, 16, 16))
@@ -1382,7 +1432,32 @@ def compact_fp8_decode_weights(
                 raise ValueError("Compact decode weights require matching L1 and L2 payloads")
             return l1, l2
 
+    grouped_shapes = ((8, 1, 16, 16), (1, 8, 16, 16), (8, 2, 8, 16), (1, 16, 8, 16))
+    grouped = tuple(w.dim() == 7 and w.shape[3:] in grouped_shapes
+                    for w in (l1, l2))
+    if any(grouped) and (not all(grouped) or l1.size(5) != l2.size(5)):
+        raise ValueError("Grouped decode weights require matching L1 and L2 payloads")
+    pair = (l1, l2) if all(grouped) else None
+    if pair is None and l1.dim() == 7:
+        pair = _try_grouped_decode(l1, l2)
+    if pair is not None:
+        if any(w.size(3) != 8 for w in pair):
+            return original
+        # The explicit compact API returns independent, smaller allocations.
+        def shrink(w):
+            return w.view(-1)[:w.numel() // 4 * 3].view(*w.shape[:-1], 12).clone()
+
+        return shrink(pair[0]), shrink(pair[1])
+
     interleave = _can_interleave_decode(l1, l2) and (_DECODE_INTERLEAVE or l1.size(3) == 4)
+    result = _compact_pair32(l1, l2, interleave)
+    # Preserve the caller's full aliases when the encoder rejected either
+    # weight, even if _decode_payload produced different views above.
+    return original if result[0] is l1 else result
+
+
+def _compact_pair32(l1: torch.Tensor, l2: torch.Tensor, interleave: bool):
+    original = l1, l2
     pack = getattr(_C, "_pack_decode_palette", None)
     if pack is None or any(
         weight.dtype != torch.float8_e4m3fn
@@ -1810,6 +1885,8 @@ def fp8_mega_moe(
     num_topk: Optional[int] = None,
     tokens_all_ranks: int = -1,
     mode: str = "w8a8",
+    clamp_after_silu: bool = False,
+    *,
     tactic: Optional[Any] = None,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
@@ -1843,8 +1920,10 @@ def fp8_mega_moe(
       l2_weights:      packed down projection and its scales, using the same argument convention.
       sym_buffer:      SymmBuffer (HIP IPC symmetric buffer); num_experts
                        and num_topk are taken from it unless overridden
-      activation_clamp: SwiGLU input clamp (default 10.0; inf = no clamp).
+      activation_clamp: SwiGLU limit (default 10.0; inf = no clamp).
                        Gate is upper-clamped; up is clamped symmetrically.
+      clamp_after_silu: Apply the gate limit after SiLU instead of before it.
+                        Supported for W8A8 FP8 pair32 decode (8, 4096, 1536).
       fast_math:       use fast math (expf, fast_rcp), including the
                        specialized SwiGLU path on compatible HT tiles
       is_int8:         if True, use W8A8-INT8 (int8 MMA + int8 quant);
@@ -1863,6 +1942,8 @@ def fp8_mega_moe(
                        rounding, input clamp and ``fast_math`` selection as
                        the W8A8 SwiGLU helper.
     """
+    if clamp_after_silu and mode != "w8a8":
+        raise ValueError("clamp_after_silu requires W8A8 FP8 pair32 decode")
     if mode == "w4a8":
         _w4a8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
@@ -1944,6 +2025,7 @@ def fp8_mega_moe(
         is_int8,
         tokens_all_ranks,
         decode_buffer,
+        clamp_after_silu,
     )
 
 

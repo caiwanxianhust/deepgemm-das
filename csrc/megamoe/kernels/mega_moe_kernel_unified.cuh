@@ -116,8 +116,74 @@ constexpr bool unified_ht_row_scale_geometry(
 #if defined(__gfx938__)
 using megamoe_vec4i_t = __attribute__((__vector_size__(16))) int32_t;
 
+// The symmetric allocation holds a BF16 row for each (token, route).
+// V4.1 packs those slots token-major, with a scale line after each N tile.
+// A rank can use a different GEMM family than its peers, so the addressing
+// depends only on the shared return format, never on the local tile shape.
+constexpr uint32_t kV41PackedRowBytes = 5120 +
+    ((5120 + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride;
+static_assert(kV41PackedRowBytes + kReturnScaleStride - 1 <= 5120 * sizeof(hip_bfloat16));
+
+template <bool MmacOrder>
+static __device__ __forceinline__ void* combine_slot(
+    const Buffer& buffer, uint32_t token, uint32_t route) {
+    if constexpr (MmacOrder) {
+        const uint64_t slot = static_cast<uint64_t>(token) * buffer.num_ranks + route;
+        return buffer.base + slot * kV41PackedRowBytes;
+    }
+    return buffer.get_data_buffer(token, route);
+}
+
+// Issue the first two A stages before setting up B and the epilogue.
+// Waves 0..7 cover stage 0. Waves 8..11 and 0..3 share stage 1.
+// The stage height matches the GEMM specialization selected for this tile.
+template <uint32_t Width>
+static __device__ __forceinline__ void prime_ht_a(
+    const void* matrix, char* lds, uint32_t valid_rows, uint32_t warp) {
+    const uint64_t address = reinterpret_cast<uint64_t>(matrix);
+    const uint32_t base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds));
+    const uint32_t height = (valid_rows <= 32 ? 32 : align_u32(valid_rows, 16));
+    auto load = [&](uint32_t tile, uint32_t stage) __attribute__((always_inline)) {
+        const uint32_t row = tile * 16;
+        if (row < valid_rows) {
+            const uint64_t src = address + static_cast<uint64_t>(row) * Width + stage * 128;
+            const vec4_u32 desc{broadcast_lane0(static_cast<uint32_t>(src)),
+                                broadcast_lane0(static_cast<uint32_t>(src >> 32)), Width, 0u};
+            const uint32_t dst = broadcast_lane0((base + 128 * (row + stage * height)) | 0x80000000u);
+            asm volatile("matrix_load_128x16_b8 %0, %1, moffset:0 t lds"
+                         :: "s"(desc), "s"(dst) : "memory");
+        }
+    };
+    const uint32_t wi = broadcast_lane0(warp);
+    load(wi, 0);
+    if (wi >= 8) load(wi - 8, 1);
+    else if (wi < 4) load(wi + 4, 1);
+}
+
+// A lane reads two consecutive INT8 dwords. Its second dword and the
+// matching lane's first dword form two contiguous BF16 output vectors
+// after exchanging the high/low halves with lane ^ 2.
+static __device__ __forceinline__ megamoe_vec4i_t restore_return_pairs(
+    megamoe_vec4i_t value, uint32_t lane) {
+    const bool high = (lane & 2u) != 0;
+    megamoe_vec4i_t result;
+    #pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto peer = __shfl_xor(high ? value[i] : value[i + 2], 2, kWarpSize);
+        result[i] = high ? peer : value[i];
+        result[i + 2] = high ? value[i + 2] : peer;
+    }
+    return result;
+}
+
+__device__ __forceinline__ uint32_t restored_return_column(uint32_t column) {
+    // Within a 64-column group, the lane bits [2 1 0] map to [0 1 2].
+    return (column & ~63u) | ((column & 8u) << 2) | (column & 16u) | ((column & 32u) >> 2);
+}
+
 // One wave scatters a complete LL row. Each 16-lane subgroup quantizes
 // 64 columns and the wave writes 256 contiguous bytes from the LDS tile.
+template <bool MmacOrder>
 static __device__ __forceinline__ void scatter_ll_l2_returns(
     const float* tile, uint32_t column_base, uint8_t* const* destinations,
     uint32_t rows, uint32_t hidden) {
@@ -142,13 +208,15 @@ static __device__ __forceinline__ void scatter_ll_l2_returns(
         if ((lane % kLanesPerGroup) == 0)
             *reinterpret_cast<float*>(dst + packed_return_scale_offset(hidden, scale_group)) =
                 peak * (1.0f / qmax);
-        *reinterpret_cast<uint32_t*>(dst + payload_base + column) = pack_ht_return_four(
+        *reinterpret_cast<uint32_t*>(dst + payload_base +
+            (MmacOrder ? mmac_return_column(column) : column)) = pack_ht_return_four(
             values[0] * inverse, values[1] * inverse, values[2] * inverse, values[3] * inverse);
     }
 }
 
 // Fallback for tiles that stage their L2 output in BF16. A wave owns one
 // 64-column group and scatters its quantized bytes in the same layout as HT.
+template <bool MmacOrder>
 static __device__ __forceinline__ void scatter_staged_l2_returns(
     const hip_bfloat16* tile, uint32_t stride, uint32_t columns, uint32_t column_base,
     uint8_t* const* destinations,
@@ -175,12 +243,12 @@ static __device__ __forceinline__ void scatter_staged_l2_returns(
         const uint32_t byte2 = __shfl_xor(byte, 2, kWarpSize);
         const uint32_t byte3 = __shfl_xor(byte, 3, kWarpSize);
         if ((lane & 3) == 0)
-            *reinterpret_cast<uint32_t*>(slot + offset + lane) =
+            *reinterpret_cast<uint32_t*>(slot + offset + (MmacOrder ? mmac_return_column(lane) : lane)) =
                 byte | (byte1 << 8) | (byte2 << 16) | (byte3 << 24);
     }
 }
 
-template <uint32_t kHidden, uint32_t kTopk>
+template <uint32_t kHidden, uint32_t kTopk, bool MmacOrder>
 static __device__ __forceinline__ void combine_ll_l2_returns(
     hip_bfloat16* y, const BufferSlices* slices, uint32_t num_tokens) {
     constexpr uint32_t kVectorColumns = 8;
@@ -206,7 +274,7 @@ static __device__ __forceinline__ void combine_ll_l2_returns(
         for (uint32_t k = 0; k < kTopk; ++k) {
             if (indices[k] >= 0) {
                 bases[k] = align_u64(reinterpret_cast<uint64_t>(
-                    slices->combine_token_buffer.get_data_buffer(token, k)), kReturnScaleStride);
+                    combine_slot<MmacOrder>(slices->combine_token_buffer, token, k)), kReturnScaleStride);
                 weights[k] = topk_weights[k];
                 if (lane < kGroups) {
                     const uint32_t group = wave_column / 64 + lane;
@@ -254,12 +322,15 @@ static __device__ __forceinline__ void combine_ll_l2_returns(
             #pragma unroll
             for (uint32_t i = 0; i < kVectorColumns / 2; ++i)
                 out[i] = static_cast<int32_t>(pack_bf16x2_ht(accum[i][0], accum[i][1]));
-            *reinterpret_cast<megamoe_vec4i_t*>(y + static_cast<uint64_t>(token) * kHidden + column) = out;
+            const uint32_t dst = MmacOrder ? restored_return_column(column) : column;
+            if constexpr (MmacOrder) out = restore_return_pairs(out, lane);
+            *reinterpret_cast<megamoe_vec4i_t*>(y + static_cast<uint64_t>(token) * kHidden + dst) = out;
         }
     }
 }
 
 // Split each staged return row across two waves, as in the direct HT path.
+template <bool MmacOrder>
 static __device__ __forceinline__ void combine_staged_l2_returns(
     hip_bfloat16* y, const BufferSlices* slices, uint32_t num_tokens,
     uint32_t hidden, uint32_t topk) {
@@ -281,7 +352,7 @@ static __device__ __forceinline__ void combine_staged_l2_returns(
             for (uint32_t k = 0; k < topk; ++k) {
                 if (indices[k] < 0) continue;
                 const uint64_t base =
-                    reinterpret_cast<uint64_t>(slices->combine_token_buffer.get_data_buffer(token, k));
+                    reinterpret_cast<uint64_t>(combine_slot<MmacOrder>(slices->combine_token_buffer, token, k));
                 const auto* slot = reinterpret_cast<const uint8_t*>(align_u64(base, kReturnScaleStride));
                 float scale = 0.0f;
                 const uint32_t first_lane = lane & ~(64 / kVectorColumns - 1);
@@ -305,7 +376,144 @@ static __device__ __forceinline__ void combine_staged_l2_returns(
             #pragma unroll
             for (uint32_t j = 0; j < kVectorColumns / 2; ++j)
                 out[j] = static_cast<int32_t>(pack_bf16x2_ht(accum[2 * j], accum[2 * j + 1]));
-            *reinterpret_cast<megamoe_vec4i_t*>(y + static_cast<uint64_t>(token) * hidden + column) = out;
+            const uint32_t dst = MmacOrder ? restored_return_column(column) : column;
+            if constexpr (MmacOrder) out = restore_return_pairs(out, lane);
+            *reinterpret_cast<megamoe_vec4i_t*>(y + static_cast<uint64_t>(token) * hidden + dst) = out;
+        }
+    }
+}
+
+static __device__ __forceinline__ void accumulate_return_four(
+    float* acc, int32_t word, float eff_s) {
+    float q0, q1, q2, q3;
+    asm("v_cvt_f32_i32_sdwa %0, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
+        "v_cvt_f32_i32_sdwa %1, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1\n\t"
+        "v_cvt_f32_i32_sdwa %2, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2\n\t"
+        "v_cvt_f32_i32_sdwa %3, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3"
+        : "=&v"(q0), "=&v"(q1), "=&v"(q2), "=&v"(q3) : "v"(word));
+    using Pair = vec<float, 2>;
+    const Pair in_lo{q0, q1}, in_hi{q2, q3}, scale{eff_s, eff_s};
+    Pair out_lo{acc[0], acc[1]}, out_hi{acc[2], acc[3]};
+    asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_lo) : "v"(scale), "v"(in_lo));
+    asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_hi) : "v"(scale), "v"(in_hi));
+    acc[0] = out_lo[0];
+    acc[1] = out_lo[1];
+    acc[2] = out_hi[0];
+    acc[3] = out_hi[1];
+}
+
+// The two waves for a token each read 40 scale groups and five 512-byte
+// stripes. Fetch the next stripes while combining the current one. A masked
+// slot is allocated but may contain arbitrary bytes from an earlier launch.
+template <uint32_t kTopk>
+static __device__ __forceinline__ void combine_s64_l2_returns(
+    hip_bfloat16* y, const BufferSlices& slices, uint32_t num_tokens,
+    uint32_t sm, uint32_t warp, uint32_t lane) {
+    static_assert(kTopk == 3 || kTopk == 6);
+    constexpr uint32_t kTokenBytes = 5120 * sizeof(hip_bfloat16);
+    constexpr uint32_t kStripes = 5, kPrefetch = 3;
+    constexpr uint32_t kTokensPerBlock = 12 / 2;
+    using Payload = __attribute__((__vector_size__(8))) int32_t;
+    auto uniform = [](uint64_t p) {
+        return static_cast<uint64_t>(broadcast_lane0(static_cast<uint32_t>(p))) |
+              (static_cast<uint64_t>(broadcast_lane0(static_cast<uint32_t>(p >> 32))) << 32);
+    };
+    const uint32_t start = (warp & 1u) * 2560;
+    const auto base = uniform(align_u64(reinterpret_cast<uint64_t>(slices.combine_token_buffer.base),
+                                        kReturnScaleStride));
+    const auto out = uniform(reinterpret_cast<uint64_t>(y));
+    const auto weights = uniform(reinterpret_cast<uint64_t>(slices.input_topk_weights_buffer.base));
+    const auto indices = uniform(reinterpret_cast<uint64_t>(slices.input_topk_idx_buffer.base));
+    // Replicate a valid lane for unused entries. All lanes then issue the
+    // same loads with no masked register merge before the explicit wait.
+    const uint32_t scale_offset = packed_return_scale_offset(5120, start / 64 + (lane < 40 ? lane : 0));
+    const uint32_t dst = (start + restored_return_column(lane * 8)) * sizeof(hip_bfloat16);
+    uint32_t offset[kStripes];
+    #pragma unroll
+    for (uint32_t j = 0; j < kStripes; ++j) {
+        const uint32_t column = start + lane * 8 + j * 512;
+        offset[j] = column + packed_return_payload_padding(column);
+    }
+    for (uint32_t token = sm * kTokensPerBlock + warp / 2; token < num_tokens;
+         token += 64 * kTokensPerBlock) {
+        const uint64_t row = static_cast<uint64_t>(token) * kTokenBytes;
+        uint32_t weight;
+        int32_t sign;
+        // Only the sign of the int64 expert index is needed.
+        const uint32_t route = token * kTopk + (lane < kTopk ? lane : 0);
+        asm volatile("global_load_dword %0, %1, %2 offset:4"
+                     : "=v"(sign) : "v"(route * 8), "s"(indices) : "memory");
+        asm volatile("global_load_dword %0, %1, %2"
+                     : "=v"(weight) : "v"(route * 4), "s"(weights) : "memory");
+
+        uint64_t slot[kTopk];
+        Payload data[kStripes][kTopk];
+        float scales[kTopk];
+        auto fetch = [&](uint32_t j) __attribute__((always_inline)) {
+            #pragma unroll
+            for (uint32_t k = 0; k < kTopk; ++k) {
+                asm volatile("global_load_dwordx2 %0, %1, %2"
+                             : "=v"(data[j][k]) : "v"(offset[j]), "s"(slot[k]) : "memory");
+            }
+        };
+
+        #pragma unroll
+        for (uint32_t k = 0; k < kTopk; ++k) {
+            slot[k] = base + (static_cast<uint64_t>(token) * kTopk + k) * kV41PackedRowBytes;
+            asm volatile("global_load_dword %0, %1, %2"
+                         : "=v"(scales[k]) : "v"(scale_offset), "s"(slot[k]) : "memory");
+        }
+        #pragma unroll
+        for (uint32_t j = 0; j < kPrefetch; ++j) fetch(j);
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(%0)" :: "n"(kPrefetch * kTopk) : "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("" : "+v"(sign), "+v"(weight));
+        const uint32_t mask = static_cast<uint32_t>(__ballot(sign >= 0)) & ((1u << kTopk) - 1);
+        if (!mask) {
+            // Retire the unused payload loads before recycling their registers.
+            asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+            const megamoe_vec4i_t zero{};
+            #pragma unroll
+            for (uint32_t j = 0; j < kStripes; ++j)
+                asm volatile("global_store_dwordx4 %0, %1, %2 slc"
+                             :: "v"(dst + j * 1024), "v"(zero), "s"(out + row) : "memory");
+            continue;
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < kTopk; ++k) {
+            asm volatile("" : "+v"(scales[k]));
+            const float w = __uint_as_float(__builtin_amdgcn_readlane(weight, k));
+            scales[k] = (mask & (1u << k)) ? scales[k] * w : 0.0f;
+        }
+        #pragma unroll
+        for (uint32_t j = 0; j < kStripes; ++j) {
+            const uint32_t remaining = kStripes - 1 - j;
+            const uint32_t pending = remaining < kPrefetch ? remaining : kPrefetch - 1;
+            const uint32_t source = (j * 8 + lane / 8) * 4;
+            float factors[kTopk];
+            #pragma unroll
+            for (uint32_t k = 0; k < kTopk; ++k)
+                asm volatile("ds_bpermute_b32 %0, %1, %2"
+                             : "=v"(factors[k]) : "v"(source), "v"(scales[k]) : "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(%0) lgkmcnt(0)" :: "n"(pending * kTopk) : "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            if (j + kPrefetch < kStripes) fetch(j + kPrefetch);
+            float acc[8] = {};
+            #pragma unroll
+            for (uint32_t k = 0; k < kTopk; ++k) {
+                asm volatile("" : "+v"(factors[k]), "+v"(data[j][k]));
+                accumulate_return_four(acc, data[j][k][0], factors[k]);
+                accumulate_return_four(acc + 4, data[j][k][1], factors[k]);
+            }
+            megamoe_vec4i_t packed;
+            #pragma unroll
+            for (uint32_t i = 0; i < 4; ++i)
+                packed[i] = static_cast<int32_t>(pack_bf16x2_ht(acc[2 * i], acc[2 * i + 1]));
+            const auto result = restore_return_pairs(packed, lane);
+            asm volatile("global_store_dwordx4 %0, %1, %2 slc"
+                         :: "v"(dst + j * 1024), "v"(result), "s"(out + row) : "memory");
         }
     }
 }
@@ -629,17 +837,19 @@ void mega_moe_fp8_kernel_unified(
                   "unified HT requires BM divisible by 16, BM >= 64 and BK=64");
     static_assert(!kLLGemm || (BLOCK_N == 256 && BLOCK_K == 64),
                   "unified LL requires BN=256/BK=64");
-    // HT group-quant granularity equals one fused-GEMM call's output width:
-    // every L1 call produces exactly one scale group, and the L2 groupwise
-    // GEMM consumes the same granularity.
-    // Group-quant granularity: one fused L1 call's SwiGLU output width by
-    // default.  Overridable because a 768-wide L1 tile yields 384 channels,
-    // which does not divide ih = 2048 (hy4) -- there the caller pins 128 and
-    // a single tile emits several groups (kGS/kWarpsPerGroup in the epilogue,
-    // 768/2 = 3 x 128; the 256-wide tail emits one).
+    // Default to the SwiGLU output width of one L1 tile. An explicit
+    // group can subdivide each tile or have a shorter final group.
     constexpr uint32_t kHTGroupSize =
         (kHTGroupSizeArg != 0) ? kHTGroupSizeArg : (kL1BlockN / 2);
-    constexpr uint32_t kL2Groups = L2_SHAPE_K / kHTGroupSize;
+    // HY4 S64 assigns one dynamic FP8 scale to each L1 tile, including
+    // the 256-column gate/up tail. L2 consumes 5 x K384 + K128.
+    constexpr bool kHy4W12 = kNumSMs == 64 && kNumRanks == 8 && kNumExpertsPerRank == 32 &&
+        kNumTopk == 8 && kHidden == 6144 && kIntermediateHidden == 2048 &&
+        !kUseRingBuffer && !kIsInt8 && kAdjacentGateUp && BLOCK_M == 128 && BLOCK_K == 64 &&
+        kNumTotalWarps == 12 && kNumMathWarps == 12 && kL1BlockN == 768 &&
+        kL1HasTail && kL1TailN == 256 && kL1TailWarps == 8 && kUseL2W12X && kHTGroupSize == 384;
+    constexpr uint32_t kL2Groups = (L2_SHAPE_K + kHTGroupSize - 1) / kHTGroupSize;
+    static_assert(!kHy4W12 || (kNumL1BlockNs == kL2Groups && kL2Groups == 6));
     static_assert(kL1BlockN % (kNumMathWarps * 16) == 0,
                   "L1 tile width must divide evenly by the L1 math-warp count * 16");
     static_assert(kBlockNTile % (kNumMathWarpsL2 * 16) == 0,
@@ -689,7 +899,7 @@ void mega_moe_fp8_kernel_unified(
     static_assert(kL2TailOverlap < BLOCK_N, "L2 tail overlap must stay below one tile");
     static_assert(L1_SHAPE_K % BLOCK_K == 0, "hidden must divide evenly by BLOCK_K");
     static_assert(L2_SHAPE_K % BLOCK_K == 0, "intermediate_hidden must divide evenly by BLOCK_K");
-    static_assert(L2_SHAPE_K % kHTGroupSize == 0,
+    static_assert(kHy4W12 || L2_SHAPE_K % kHTGroupSize == 0,
                   "intermediate_hidden must divide evenly by the L1 group size (BLOCK_N/2)");
     static_assert(kIntermediateHidden % kGroupQuantSize == 0,
                   "intermediate_hidden must divide evenly by kGroupQuantSize");
@@ -843,27 +1053,37 @@ void mega_moe_fp8_kernel_unified(
         kPeerDeltaSlots * sizeof(int64_t) + BLOCK_M * sizeof(uint8_t*) +
         2048u + kDynamicCounterBytes;
     constexpr bool kPairAFits = DG_MEGAMOE_DBUG == 0 && kPairLdsBytes <= 64u * 1024u;
-    constexpr bool kL1PairA128 = kPairAFits && kL1ShortRows &&
+    constexpr bool kL1PairA128 = kPairAFits && (kL1ShortRows || kHy4W12) &&
         (BLOCK_M == 128 || kFullRowScale) &&
         L1_SHAPE_K % (2u * BLOCK_K) == 0 && kAStagesHT == 4;
     constexpr bool kL2PairA128 = kPairAFits && kL2ShortRows &&
-        kHTGroupSize == 6u * BLOCK_K && L2_SHAPE_K % kHTGroupSize == 0 && kAStagesHT == 4;
+        kHTGroupSize == 6u * BLOCK_K && (L2_SHAPE_K % kHTGroupSize == 0 || kHy4W12) && kAStagesHT == 4;
     constexpr uint32_t kALdsBytes = (kL1PairA128 || kL2PairA128)
         ? kAPairBytes : kAStagesHT * BLOCK_M * BLOCK_K;
     // The wave masks, 6-by-7 tile traversal and the reclaimed scale storage
-    // below are specializations of this exact 8-rank non-ring FP8 layout.
+    // below are specializations of this 8-rank FP8 layout with either L1 staging policy.
     constexpr bool kS64HT = kNumSMs == 64 && kNumDispatchSMs == 4 &&
-        kNumTotalWarps == 12 && kNumRanks == 8 && kNumExpertsPerRank == 52 &&
-        kNumTopk == 6 && kHidden == 5120 && kIntermediateHidden == 2304 &&
-        !kLLGemm && !kUseRingBuffer && !kIsInt8 && kStaticFastMath &&
+        kNumTotalWarps == 12 && kNumRanks == 8 &&
+        (kNumTopk == 3 || kNumTopk == 6) && kHidden == 5120 && kIntermediateHidden == 2304 &&
+        !kLLGemm && !kIsInt8 && kStaticFastMath &&
         kFullRowScale && kL1ShortRows && kUseL2W12X &&
         kL1PairA128 && kL2PairA128 && BLOCK_M == 128 && BLOCK_N == 768;
-    __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kALdsBytes + (kS64HT ? 64u * 48u : 0u)];
+    __shared__ __align__(16) char a_lds_ht[kLLGemm ? 16 : kALdsBytes];
     constexpr uint32_t kL2TileNCheck = kUseL2W12X ? kL2WideN : BLOCK_N;
     constexpr uint32_t kL2WarpsCheck = kUseL2W12X ? 12u : kNumMathWarpsL2;
     constexpr bool kUniformReturnShape = !kIsInt8 &&
         supports_ht_packed_return(kHidden, kIntermediateHidden);
-    constexpr bool kStagedReturn = kUniformReturnShape && !kWideRowScale;
+    constexpr bool kMmacReturnOrder = kUniformReturnShape &&
+        use_mmac_return_order(kHidden, kIntermediateHidden);
+    // Step5: coalesce the group-64 INT8 scatter in the retired A tile.
+    // Keep the common 768-column wire format even when a peer uses BM64.
+    constexpr bool kStep5PackedScatter = kNumSMs == 64 && kNumRanks == 8 &&
+        kNumExpertsPerRank == 44 && kNumTopk == 8 && kHidden == 4096 &&
+        kIntermediateHidden == 1536 && !kUseRingBuffer && kAdjacentGateUp &&
+        kUniformReturnShape && DG_MEGAMOE_DBUG == 0 && BLOCK_M == 128 &&
+        BLOCK_K == 64 && !kUseL2W12X && BLOCK_N == kNumMathWarpsL2 * 64 &&
+        (BLOCK_N == 512 || BLOCK_N == 1024);
+    constexpr bool kStagedReturn = kUniformReturnShape && !kWideRowScale && !kStep5PackedScatter;
     constexpr bool kLLPacked = kStagedReturn && kLLGemm && BLOCK_N == kLLPackedTileColumns;
     constexpr bool kHTDirectPacked = kStagedReturn && !kLLGemm && !kUseL2W12X &&
         BLOCK_M != 256 && BLOCK_N == kNumMathWarpsL2 * 64;
@@ -882,16 +1102,22 @@ void mega_moe_fp8_kernel_unified(
     // A packed INT8 band has its own LDS budget and can fit without a BF16 band.
     constexpr bool kL2DirectScatter = kL2Bf16DirectScatter || kUseInt8Combine;
 
+    static_assert(!kS64HT || (kSiluResultElems * sizeof(hip_bfloat16) >=
+                   BLOCK_M * (1 + 16) * sizeof(float) && kMmacReturnOrder),
+                  "S64 requires one input and sixteen return scale slots per row");
     static_assert(!kS64HT || (kWideRowScale && kUseInt8Combine),
                   "S64 full-row mode requires a dynamic INT8 return");
     // Leave space in the BF16-sized slot for base alignment and one 64 B
     // scale line per tile. Both payload and sideband start on a 64 B boundary.
-    constexpr bool kInterleavedReturnScales = kWideRowScale &&
-        kL2ShortRows && kL2WideN == kReturnTileColumns &&
-        (!kL2HasTail || kL2TailN == 512) &&
+    constexpr bool kInterleavedReturnScales =
+        (kStep5PackedScatter || (kWideRowScale && kL2ShortRows &&
+         kL2WideN == kReturnTileColumns && (!kL2HasTail || kL2TailN == 512))) &&
         (kReturnScaleStride - 1 + kHidden +
          ((kHidden + kReturnTileColumns - 1) / kReturnTileColumns) * kReturnScaleStride <= 2 * kHidden);
-    static_assert(!kWideRowScale || (kUseInt8Combine && kInterleavedReturnScales));
+    static_assert(!kHy4W12 || (kUseInt8Combine && !kInterleavedReturnScales),
+                  "HY4 uses the existing group-64 INT8 payload with a trailing scale array");
+    static_assert(!(kWideRowScale || kStep5PackedScatter) ||
+                  (kUseInt8Combine && kInterleavedReturnScales));
     static_assert(!kStaticFastMath || kFullRowScale);
     static_assert(!kFullRowScale || kWideRowScale || kHTDirectPacked);
     auto return_row_base = [combine_return](const void* slot) {
@@ -899,6 +1125,13 @@ void mega_moe_fp8_kernel_unified(
         return (kInterleavedReturnScales ||
                 (kStagedReturn && combine_return != HTCombineReturn::Bf16))
             ? align_u64(ptr, kReturnScaleStride) : ptr;
+    };
+    auto output_slot = [&](uint32_t token, uint32_t route) {
+        if constexpr (kMmacReturnOrder) {
+            if (combine_return != HTCombineReturn::Bf16)
+                return combine_slot<true>(slices.combine_token_buffer, token, route);
+        }
+        return slices.combine_token_buffer.get_data_buffer(token, route);
     };
     constexpr uint32_t kFullRowSfStride = kS64HT ? 4u : kL2Groups;
     constexpr bool kCacheReturnAddress =
@@ -1040,7 +1273,6 @@ void mega_moe_fp8_kernel_unified(
 
     // =====================================================================
     // Use the unused tail of l2_sf, separately from the [scale,pad,address] rows.
-    // In non-ring mode a published input remains immutable for the entire operation.
     constexpr bool kReusePull = kS64HT;
     const auto pull_cache = [&]() -> uint32_t* {
         return slices.l2_sf_buffer.get_data_buffer<uint32_t>(0) +
@@ -1078,36 +1310,48 @@ void mega_moe_fp8_kernel_unified(
             }
         };
 
-        // #Count tokens per expert
-        read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
-            __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
-                                   __ATOMIC_RELAXED, __memory_scope_work_group);
-        });
-        __syncthreads();  // replaced sync_dispatch("D#1")
-        if (is_dispatch_block) {
-            DG_PROF_TS(1);  // dsp: t_count_done
-        }
-        DG_PHASE(2, 0);
-
-        // #Stake out per-expert SM offsets (skip empty experts on non-0 SMs)
-        for (uint32_t i = thread_idx; i < ne; i += kNumThreads) {
-            const uint32_t cnt = smem_expert_count[i];
-            if (cnt != 0u || sm_idx == 0u) {
-                const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(cnt);
-                smem_expert_count[i] = static_cast<uint32_t>(
-                    __hip_atomic_fetch_add(reinterpret_cast<volatile unsigned long long*>(
-                        workspace.get_expert_send_count_ptr(i)), send_value,
-                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
+        // Until the peer barrier the zeroed receive table is local scratch.
+        // Every routed row claims one slot. Publish the aggregate counts
+        // once per expert instead of issuing system atomics from every CTA.
+        auto* local_counts = reinterpret_cast<uint32_t*>(workspace.get_expert_recv_count_ptr(0, 0));
+        if constexpr (!kS64HT) {
+            // #Count tokens per expert
+            read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
+                __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
+                                       __ATOMIC_RELAXED, __memory_scope_work_group);
+            });
+            __syncthreads();  // replaced sync_dispatch("D#1")
+            if (is_dispatch_block) {
+                DG_PROF_TS(1);  // dsp: t_count_done
             }
+            DG_PHASE(2, 0);
+
+            // #Stake out per-expert SM offsets (skip empty experts on non-0 SMs)
+            for (uint32_t i = thread_idx; i < ne; i += kNumThreads) {
+                const uint32_t cnt = smem_expert_count[i];
+                if (cnt != 0u || sm_idx == 0u) {
+                    const uint64_t send_value = (1ull << 32) | static_cast<uint64_t>(cnt);
+                    smem_expert_count[i] = static_cast<uint32_t>(
+                        __hip_atomic_fetch_add(reinterpret_cast<volatile unsigned long long*>(
+                            workspace.get_expert_send_count_ptr(i)), send_value,
+                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
+                }
+            }
+            __syncthreads();  // replaced sync_dispatch("D#2")
         }
-        __syncthreads();  // replaced sync_dispatch("D#2")
 
         // #Write source token-topk indices to remote ranks
         read_topk_idx([&](uint32_t token_topk_idx, int expert_idx) {
             const auto dst_rank_idx = expert_idx / epr;
             const auto dst_local_expert_idx = expert_idx % epr;
-            const auto dst_slot = __hip_atomic_fetch_add(smem_expert_count + expert_idx, 1u,
-                                   __ATOMIC_RELAXED, __memory_scope_work_group);
+            uint32_t dst_slot;
+            if constexpr (kS64HT) {
+                dst_slot = __hip_atomic_fetch_add(
+                    local_counts + expert_idx, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                dst_slot = __hip_atomic_fetch_add(
+                    smem_expert_count + expert_idx, 1u, __ATOMIC_RELAXED, __memory_scope_work_group);
+            }
             const auto dst_ptr = workspace.get_src_token_topk_idx_ptr(
                 dst_local_expert_idx, sym.rank_idx, dst_slot);
             *static_cast<uint32_t*>(sym.map(const_cast<uint32_t*>(dst_ptr), dst_rank_idx)) = token_topk_idx;
@@ -1130,6 +1374,15 @@ void mega_moe_fp8_kernel_unified(
         DG_PHASE(4, 0);
 
         if (sm_idx == 0) {
+            if constexpr (kS64HT) {
+                for (uint32_t e = thread_idx; e < ne; e += kNumThreads) {
+                    const auto count = __hip_atomic_load(
+                        local_counts + e, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    *workspace.get_expert_send_count_ptr(e) = (1ull << 32) | count;
+                }
+                __threadfence_system();
+                __syncthreads();
+            }
             rank_barrier(signal_buffers, rank_idx, nr, kSplitBeforePullBarrierTag);
         }
         grid_sync(workspace.template get_grid_sync_count_ptr<kSplitDispatchGridSyncIndex>(),
@@ -1197,6 +1450,7 @@ void mega_moe_fp8_kernel_unified(
     // =====================================================================
     // DISPATCH PULL (+ HT Cooperative All-SM Warmup Pull)
     // =====================================================================
+    uint32_t first_stable_l1_block = 0;
     if (is_dispatch_block || !kLLGemm) {
         if (is_dispatch_block) {
             DG_PROF_TS(4);  // dsp: t_pull_start
@@ -1208,13 +1462,22 @@ void mega_moe_fp8_kernel_unified(
 
         // O2b (8-token work-conserving chunk pull) + O5 (explicit 2-buffer
         // software pipeline + 1 arrival atomic per chunk) + D3 producer.
-        // For HT, all kNumSMs warps pull kWarmupChunks lock-free striped
-        // chunks first (< 320 ring blocks -> ring_gen == 0) so epilogue SMs
-        // enter L1 with initial m-blocks warm in L2 instead of spinning on l1_wait.
+        // Pull the first chunks without a shared cursor. On the 64-CU path
+        // a shorter warmup lets the compute CTAs enter L1 while the dispatch
+        // CTAs continue pulling the remaining chunks.
         scheduler.fetch_expert_recv_count();
 
+        if constexpr (kS64HT && kUseRingBuffer) {
+            // A pull-cache reader can outlive the GEMMs that release a slot.
+            // Block b is its last writer iff b + slots >= blocks. Include the
+            // padding at each expert boundary when computing this cutoff.
+            const uint32_t blocks = scheduler.get_pool_block_offset(epr);
+            const uint32_t slots = workspace.num_l1_pool_tokens / BLOCK_M;
+            first_stable_l1_block = blocks > slots ? blocks - slots : 0u;
+        }
+
         constexpr uint32_t kPullChunk = 8;
-        constexpr uint32_t kWarmupChunks = kLLGemm ? 0u : 128u;
+        constexpr uint32_t kWarmupChunks = kLLGemm ? 0u : (kS64HT ? kNumSMs : 128u);
         static_assert(BLOCK_M % kPullChunk == 0,
                       "BLOCK_M must be a multiple of kPullChunk");
         constexpr uint32_t kNumInt4 = kHidden / 16;
@@ -1270,6 +1533,14 @@ void mega_moe_fp8_kernel_unified(
         uint32_t prof_pull_tokens = 0;
 #endif
         uint32_t warmup_c = warp_idx * kNumSMs + sm_idx;
+        if constexpr (kS64HT) {
+            // Dispatch CTAs pull from the shared cursor immediately. Give
+            // each warmup chunk to exactly one wave of a compute CTA.
+            constexpr uint32_t kWarmupCTAs = kNumSMs / 2;
+            static_assert(kWarmupChunks <= kWarmupCTAs * kNumTotalWarps);
+            warmup_c = is_dispatch_block || epilogue_sm_idx >= kWarmupCTAs
+                ? kWarmupChunks : warp_idx * kWarmupCTAs + epilogue_sm_idx;
+        }
         bool doing_warmup = (!kLLGemm && kWarmupChunks > 0u);
         while (true) {
             uint32_t chunk_idx = 0;
@@ -1343,6 +1614,18 @@ void mega_moe_fp8_kernel_unified(
             const uint32_t chunk_in_expert = chunk_idx - expert_start_chunk;
             const uint32_t chunk_tok_start = chunk_in_expert * kPullChunk;
             const uint32_t chunk_len = constexpr_min(kPullChunk, expert_tokens - chunk_tok_start);
+            // Stripe the source list in units of a complete pull chunk.
+            // Rotate peers by expert to spread concurrent INT8 returns. The
+            // destination and its arrival counter keep the original M order.
+            uint32_t source_start = chunk_tok_start;
+            if constexpr (kS64HT) {
+                constexpr uint32_t stripes = kNumRanks;
+                const uint32_t depth = expert_tokens / (kPullChunk * stripes);
+                if (chunk_in_expert < depth * stripes) {
+                    const uint32_t stripe = (chunk_in_expert + current_expert_idx) % stripes;
+                    source_start = (stripe * depth + chunk_in_expert / stripes) * kPullChunk;
+                }
+            }
             const uint32_t m_blk_in_expert = chunk_tok_start / BLOCK_M;
             const uint32_t block_start_in_expert = m_blk_in_expert * BLOCK_M;
             const uint32_t chunk_start_in_block = chunk_tok_start - block_start_in_expert;
@@ -1423,9 +1706,9 @@ void mega_moe_fp8_kernel_unified(
                 // into lanes 0..chunk_len-1. Since rank assignment is monotonic,
                 // chunks inside a single rank skip the per-token ballot loop.
                 uint32_t r_first = 0, tok_first = 0, r_last = 0, tok_last = 0;
-                find_rank_and_off(chunk_tok_start, r_first, tok_first);
+                find_rank_and_off(source_start, r_first, tok_first);
                 if (chunk_len > 1) {
-                    find_rank_and_off(chunk_tok_start + chunk_len - 1, r_last, tok_last);
+                    find_rank_and_off(source_start + chunk_len - 1, r_last, tok_last);
                 } else {
                     r_last = r_first;
                     tok_last = tok_first;
@@ -1439,7 +1722,7 @@ void mega_moe_fp8_kernel_unified(
                     }
                     for (uint32_t t_i = 1; t_i + 1 < chunk_len; ++t_i) {
                         uint32_t rt = 0, tt = 0;
-                        find_rank_and_off(chunk_tok_start + t_i, rt, tt);
+                        find_rank_and_off(source_start + t_i, rt, tt);
                         if (lane == t_i) {
                             my_meta_r = rt;
                             my_tok_in_rank = tt;
@@ -1465,9 +1748,10 @@ void mega_moe_fp8_kernel_unified(
 
                 // An in-flight or absent row falls back to the original remote address.
                 const uint32_t key = my_meta_r * num_max_tokens_per_rank + my_meta_t;
+                const bool stable_row = pool_block_idx >= first_stable_l1_block;
                 uint32_t hit = 0;
                 if constexpr (kReusePull) {
-                    if (lane < chunk_len && my_meta_r != rank_idx) {
+                    if (stable_row && lane < chunk_len && my_meta_r != rank_idx) {
                         hit = __hip_atomic_load(pull_cache()+key, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
                     }
                 }
@@ -1566,7 +1850,7 @@ void mega_moe_fp8_kernel_unified(
                 asm volatile("s_waitcnt vmcnt(0)\n\t" ::: "memory");
                 // All 64 lanes have retired their section of the same wave's 5 KiB store.
                 if constexpr (kReusePull) {
-                    if (lane < chunk_len && my_meta_r != rank_idx && !hit)
+                    if (stable_row && lane < chunk_len && my_meta_r != rank_idx && !hit)
                         __hip_atomic_store(pull_cache()+key, l1_tok_base+lane+1,
                                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
@@ -1787,6 +2071,11 @@ void mega_moe_fp8_kernel_unified(
             }
             __syncthreads();
             DG_PROF_ACC(prof_l1_wait);
+
+            if constexpr (kS64HT) {
+                prime_ht_a<kHidden>(
+                    slices.l1_token_buffer.get_data_buffer(l1_m_idx), a_lds_ht, valid_m, warp_idx);
+            }
             DG_PHASE(11, pool_block_idx);
 
             if (valid_m == 0) {
@@ -1817,7 +2106,7 @@ void mega_moe_fp8_kernel_unified(
                     (128 / 8) * kWarpSizeLocal * kNumMathWarps *
                     (BLOCK_N / (kNumMathWarps * 16));
                 const char* matrixB = reinterpret_cast<const char*>(
-                    l1_weights + expert_idx * L1_SHAPE_N * L1_SHAPE_K
+                    l1_weights + static_cast<uint64_t>(expert_idx) * L1_SHAPE_N * L1_SHAPE_K
                     + n_blk * kLdElementsPerBlockL1);
                 const float* matrixB_scale = l1_weights_scale + expert_idx * L1_SHAPE_N
                     + n_blk * BLOCK_N;
@@ -1880,16 +2169,16 @@ void mega_moe_fp8_kernel_unified(
                 }
             } else {
                 // ---- HT GEMM: gemm_ht_tile over Marlin-permuted weights ----
-                const int expert_b_base_l1 = broadcast_lane0(
-                    expert_idx * L1_SHAPE_N * L1_SHAPE_K);
+                const auto* matrixB = l1_weights +
+                    static_cast<uint64_t>(broadcast_lane0(expert_idx)) * L1_SHAPE_N * L1_SHAPE_K;
                 const float* matrixB_scale = l1_weights_scale +
                     broadcast_lane0(expert_idx * L1_SHAPE_N);
 
 #if DG_MEGAMOE_DBUG
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == kNumDispatchSMs) {
-                    DG_DBUG_PRINTF("L1HT blk=%d exp=%u m_idx=%u n_blk=%u valid_m=%u A=%p Bbase=%d M=%u\n",
+                    DG_DBUG_PRINTF("L1HT blk=%d exp=%u m_idx=%u n_blk=%u valid_m=%u A=%p B=%p M=%u\n",
                         (int)blockIdx.x, expert_idx, m_idx, n_blk, valid_m,
-                        (void*)matrixA, expert_b_base_l1,
+                        (void*)matrixA, (void*)matrixB,
                         scheduler.get_num_tokens(expert_idx));
                 }
 #endif
@@ -1908,13 +2197,13 @@ void mega_moe_fp8_kernel_unified(
                     ? ((n_blk < kNumWideL1Tiles) ? kNumMathWarps : 8u)
                     : (l1_tail ? kL1TailWarps : kNumMathWarps);
                 if (epilogue_warp_idx < l1_math_warps) {
-                    constexpr int kL1Groups = kIntermediateHidden / kHTGroupSize;
+                    constexpr int kL1Groups = kL2Groups;
                     if constexpr (BLOCK_M == 256) {
                         // Dedicated BM256 path: 8 math warps, each covering
                         // all 256 rows x 32 cols (acc[16][2]).
                         gemm_ht_tile_bm256_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                  BLOCK_N, BLOCK_K, kIsInt8>(
-                            matrixA, l1_weights, expert_b_base_l1,
+                            matrixA, matrixB, 0,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m,
                             scheduler.get_num_tokens(expert_idx),
@@ -1935,7 +2224,7 @@ void mega_moe_fp8_kernel_unified(
                                          BLOCK_M, kL1BlockN, BLOCK_K,
                                          kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                          false, kRegOptTileKernel, false, kAdjacentGateUp>(
-                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
                                     scheduler.get_num_tokens(expert_idx),
@@ -1955,7 +2244,7 @@ void mega_moe_fp8_kernel_unified(
                                          BLOCK_M, kNarrowL1BlockN, BLOCK_K,
                                          8, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                          true, kRegOptTileKernel, false, kAdjacentGateUp>(
-                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
                                     scheduler.get_num_tokens(expert_idx),
@@ -1969,6 +2258,41 @@ void mega_moe_fp8_kernel_unified(
                                     static_cast<int32_t>(kNumWideL1Tiles * kL1BlockN +
                                         (n_blk - kNumWideL1Tiles) * kNarrowL1BlockN));
                             }
+                        } else if constexpr (kHy4W12) {
+                            // The tail uses eight math waves and the original K64
+                            // pipeline. Only the full-width 12-wave tile can pair
+                            // K loads without changing the mirror barrier count.
+                            auto compute = [&](auto rows_tag, auto min_rows_tag) {
+                                constexpr int rows = decltype(rows_tag)::value;
+                                auto tile = [&](auto tail_tag) {
+                                    constexpr bool tail = decltype(tail_tag)::value;
+                                    gemm_ht_tile_bm128_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
+                                             rows, tail ? kL1TailN : kL1BlockN, BLOCK_K,
+                                             tail ? kL1TailWarps : kNumMathWarps,
+                                             kIsInt8, true, kAStagesHT, kHTGroupSize,
+                                             false, kRegOptTileKernel, !tail && kL1PairA128 && rows >= 64,
+                                             kAdjacentGateUp, false, decltype(min_rows_tag)::value>(
+                                        matrixA, matrixB, 0,
+                                        matrixA_scale, matrixB_scale,
+                                        0, tail ? kL1TailTileN : n_blk, valid_m,
+                                        scheduler.get_num_tokens(expert_idx),
+                                        math_warp_offset,
+                                        slices.l2_token_buffer.get_data_buffer<uint8_t>(0),
+                                        slices.l2_sf_buffer.get_data_buffer<float>(0),
+                                        m_idx, kL1Groups, kIntermediateHidden,
+                                        smem_math_amax, a_lds_ht,
+                                        &smem_bar_count, &smem_bar_sense,
+                                        activation_clamp, fast_math);
+                                };
+                                if (l1_tail) tile(std::true_type{});
+                                else tile(std::false_type{});
+                            };
+                            // Specialize the common small remainder. More M variants
+                            // raise VGPR pressure in the shared kernel.
+                            if (valid_m <= 32)
+                                compute(std::integral_constant<int, 32>{}, std::integral_constant<int, 0>{});
+                            else
+                                compute(std::integral_constant<int, BLOCK_M>{}, std::integral_constant<int, 33>{});
                         } else if constexpr (kL1HasTail) {
                             if (l1_tail) {
                                 // Trailing kL1TailN-wide block on kL1TailWarps
@@ -1982,7 +2306,7 @@ void mega_moe_fp8_kernel_unified(
                                               : 8),
                                          kIsInt8, true, kAStagesHT, kHTGroupSize,
                                          false, kRegOptTileKernel, false, kAdjacentGateUp>(
-                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, kL1TailTileN, valid_m,
                                     scheduler.get_num_tokens(expert_idx),
@@ -1998,7 +2322,7 @@ void mega_moe_fp8_kernel_unified(
                                          BLOCK_M, kL1BlockN, BLOCK_K,
                                          kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                          false, kRegOptTileKernel, false, kAdjacentGateUp>(
-                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
                                     scheduler.get_num_tokens(expert_idx),
@@ -2018,11 +2342,11 @@ void mega_moe_fp8_kernel_unified(
                                          kNumMathWarps, kIsInt8, true, kAStagesHT, kHTGroupSize,
                                          false, kRegOptTileKernel,
                                          kL1PairA128 && (decltype(rows_tag)::value == 128 ||
-                                             (kStageBF16 && decltype(rows_tag)::value >= 64)),
+                                             (kStageBF16 && (kS64HT || decltype(rows_tag)::value >= 64))),
                                          kAdjacentGateUp, false,
                                          decltype(min_rows_tag)::value,
                                          kStageBF16, kStaticFastMath, kS64HT>(
-                                    matrixA, l1_weights, expert_b_base_l1,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m,
                                     kS64HT ? valid_m : scheduler.get_num_tokens(expert_idx),
@@ -2044,8 +2368,10 @@ void mega_moe_fp8_kernel_unified(
                                 else if constexpr (BLOCK_M == 64)
                                     compute(std::integral_constant<int, 64>{}, std::integral_constant<int, 33>{});
                                 else {
-                                    if (valid_m <= 64)
-                                        compute(std::integral_constant<int, 64>{}, std::integral_constant<int, 33>{});
+                                    if (kS64HT && valid_m <= 48)
+                                        compute(std::integral_constant<int, 48>{}, std::integral_constant<int, 33>{});
+                                    else if (valid_m <= 64)
+                                        compute(std::integral_constant<int, 64>{}, std::integral_constant<int, kS64HT ? 49 : 33>{});
                                     else if (kS64HT && valid_m <= 80)
                                         compute(std::integral_constant<int, 80>{}, std::integral_constant<int, 65>{});
                                     else if (valid_m <= 96)
@@ -2147,9 +2473,12 @@ void mega_moe_fp8_kernel_unified(
                                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
                 }
                 if constexpr (kUseRingBuffer) {
-                    __hip_atomic_fetch_add(
-                        workspace.get_l1_empty_count_ptr(ring_block_idx), 1u,
-                        __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    // The final generation has no producer waiting for this slot.
+                    if (!kS64HT || pool_block_idx < first_stable_l1_block) {
+                        __hip_atomic_fetch_add(
+                            workspace.get_l1_empty_count_ptr(ring_block_idx), 1u,
+                            __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
                 }
             }
             if constexpr (kFullRowScale) {
@@ -2160,7 +2489,8 @@ void mega_moe_fp8_kernel_unified(
                     if constexpr (kCacheReturnAddress) {
                         for (uint32_t row = thread_idx; row < valid_m; row += kNumThreads) {
                             const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + row);
-                            void* dst = slices.combine_token_buffer.get_data_buffer(meta.token_idx, meta.topk_idx);
+                            void* dst = combine_slot<kMmacReturnOrder>(
+                                slices.combine_token_buffer, meta.token_idx, meta.topk_idx);
                             *get_cached_return_address(m_idx + row) =
                                 return_row_base(sym_map_dst(dst, meta.rank_idx));
                         }
@@ -2186,7 +2516,8 @@ void mega_moe_fp8_kernel_unified(
         };
         if constexpr (kLLGemm) {
             scheduler.for_each_l1_block(run_l1_tile);
-        } else if constexpr (kS64HT) {
+        } else if constexpr (kS64HT || kHy4W12) {
+            // HY4 fits in a single page of the same expert prefix scheduler.
             scheduler.template for_each_l1_block_s64<kFullRowStageBlocks>(
                 workspace.get_l1_tile_cursor_ptr(), &smem_tile_id, run_l1_tile, true);
         } else {
@@ -2404,6 +2735,12 @@ void mega_moe_fp8_kernel_unified(
                     l1_published = broadcast_lane0(smem_is_last_l1_tile) != 0;
             }
             DG_PROF_ACC(prof_l2_wait);
+
+            if constexpr (kS64HT) {
+                if (l2_wide_tile)
+                    prime_ht_a<kIntermediateHidden>(
+                        slices.l2_token_buffer.get_data_buffer(m_idx), a_lds_ht, valid_m, warp_idx);
+            }
             DG_PHASE(20, pool_block_idx);
 
             if (valid_m == 0) {
@@ -2447,7 +2784,7 @@ void mega_moe_fp8_kernel_unified(
                     if (combine_return != HTCombineReturn::Bf16) {
                         for (uint32_t r = thread_idx; r < valid_m; r += kNumThreads) {
                             const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + r);
-                            void* dst = slices.combine_token_buffer.get_data_buffer(meta.token_idx, meta.topk_idx);
+                            void* dst = output_slot(meta.token_idx, meta.topk_idx);
                             smem_dst_row_ptr[r] = reinterpret_cast<uint8_t*>(
                                 return_row_base(sym_map_dst(dst, meta.rank_idx)));
                         }
@@ -2471,7 +2808,7 @@ void mega_moe_fp8_kernel_unified(
                         asm volatile("" : "+v"(packed));
                         // Normalize once for all row counts. The S64 packed writer
                         // uses this row scale directly for the per-group peak.
-                        smem_l2_scale[row * kL2ScaleStrideHT] =
+                        smem_l2_scale[row] =
                             __uint_as_float(packed[0]) * (1.0f / 127.0f);
                         const uint64_t dst_addr = (static_cast<uint64_t>(packed[3]) << 32) | packed[2];
                         smem_dst_row_ptr[row] = reinterpret_cast<uint8_t*>(dst_addr);
@@ -2506,7 +2843,7 @@ void mega_moe_fp8_kernel_unified(
                             smem_dst_row_ptr[r] = reinterpret_cast<uint8_t*>(*get_cached_return_address(m_idx + r));
                         } else {
                             const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + r);
-                            void* dst_ptr = slices.combine_token_buffer.get_data_buffer(meta.token_idx, meta.topk_idx);
+                            void* dst_ptr = output_slot(meta.token_idx, meta.topk_idx);
                             smem_dst_row_ptr[r] = reinterpret_cast<uint8_t*>(return_row_base(sym_map_dst(dst_ptr, meta.rank_idx)));
                         }
                     }
@@ -2547,7 +2884,7 @@ void mega_moe_fp8_kernel_unified(
                     (128 / 8) * kWarpSizeLocal * kNumMathWarps *
                     (BLOCK_N / (kNumMathWarps * 16));
                 const char* matrixB = reinterpret_cast<const char*>(
-                    l2_weights + expert_idx * L2_SHAPE_N * L2_SHAPE_K
+                    l2_weights + static_cast<uint64_t>(expert_idx) * L2_SHAPE_N * L2_SHAPE_K
                     + n_blk * kLdElementsPerBlockL2);
                 const float* matrixB_scale = l2_weights_scale + expert_idx * L2_SHAPE_N
                     + n_blk * BLOCK_N;
@@ -2565,8 +2902,8 @@ void mega_moe_fp8_kernel_unified(
                 }
             } else {
                 // ---- HT GEMM: Marlin permuted weights, direct GMEM output ----
-                const int expert_b_base_l2 = broadcast_lane0(
-                    expert_idx * L2_SHAPE_N * L2_SHAPE_K);
+                const auto* matrixB = l2_weights +
+                    static_cast<uint64_t>(broadcast_lane0(expert_idx)) * L2_SHAPE_N * L2_SHAPE_K;
                 // A scales: per-token group-wise [kL2Groups] floats written by
                 // the fused L1 epilogue.
                 const float* matrixA_scale =
@@ -2577,9 +2914,9 @@ void mega_moe_fp8_kernel_unified(
 
 #if DG_MEGAMOE_DBUG
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == 0) {
-                    DG_DBUG_PRINTF("L2HT blk=%d exp=%u m_idx=%u n_blk=%u valid_m=%u A=%p Bbase=%d C=%p M=%u\n",
+                    DG_DBUG_PRINTF("L2HT blk=%d exp=%u m_idx=%u n_blk=%u valid_m=%u A=%p B=%p C=%p M=%u\n",
                         (int)blockIdx.x, expert_idx, m_idx, n_blk, valid_m,
-                        (void*)matrixA, expert_b_base_l2, (void*)l2_output,
+                        (void*)matrixA, (void*)matrixB, (void*)l2_output,
                         l2_scheduler.get_num_tokens(expert_idx));
                 }
 #endif
@@ -2602,7 +2939,7 @@ void mega_moe_fp8_kernel_unified(
                         // boundary ratios read straight from l2_sf in GMEM.
                         gemm_ht_tile_bm256_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_N, BLOCK_K, kIsInt8>(
-                            matrixA, l2_weights, expert_b_base_l2,
+                            matrixA, matrixB, 0,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
                             l2_scheduler.get_num_tokens(expert_idx),
@@ -2620,17 +2957,18 @@ void mega_moe_fp8_kernel_unified(
                             : 0u;
                         if constexpr (kL2ShortRows) {
                             auto compute_short_l2 = [&](auto row_tag, auto n_tag, auto waves_tag) {
-                                // The 64-row payload reuses A LDS. Its FP32 scales
-                                // fit after the live L2 input-scale table.
+                                // S64 writes the payload directly. Use the remaining
+                                // scale scratch to assemble one cache line per row.
                                 constexpr bool kExternalAProducer = kL2TailProducerEligible &&
-                                    decltype(n_tag)::value == 512 && decltype(row_tag)::value >= 64;
+                                    decltype(n_tag)::value == 512 && (kS64HT || decltype(row_tag)::value >= 64);
                                 constexpr bool kWideDynamicReturn =
                                     kFullRowScale && kL2PairA128 &&
                                     (decltype(n_tag)::value == 768 || (kS64HT && kExternalAProducer)) &&
-                                    decltype(row_tag)::value >= (kS64HT ? 80 : 96) &&
+                                    (kS64HT || decltype(row_tag)::value >= 96) &&
                                     kALdsCap >= 64 * decltype(n_tag)::value &&
                                     kSiluResultElems * sizeof(hip_bfloat16) >=
                                         (kL2ScaleTableFloats + 64 * 20) * sizeof(float);
+                                static_assert(!kS64HT || kWideDynamicReturn);
                                 // The pointers already address this M tile and tile_m
                                 // below is zero. The optimized scatter uses the local bound.
                                 const uint32_t row_bound = kFullRowScale
@@ -2641,24 +2979,25 @@ void mega_moe_fp8_kernel_unified(
                                          kAStagesHT, kRegOptTileKernel, kL2DirectScatter,
                                          kALdsCap, kUseInt8Combine,
                                          decltype(n_tag)::value == 768 || (kS64HT && kExternalAProducer),
-                                         kExternalAProducer || (kL2PairA128 &&
-                                         decltype(n_tag)::value == 768 &&
-                                         (decltype(row_tag)::value == 128 ||
-                                           (kFullRowScale && decltype(n_tag)::value == 768 &&
-                                           decltype(row_tag)::value >= 64))),
+                                         kExternalAProducer || (kL2PairA128 && decltype(n_tag)::value == 768 &&
+                                             (decltype(row_tag)::value == 128 || kS64HT ||
+                                              (kFullRowScale && decltype(row_tag)::value >= 64))),
                                          false, kFullRowScale, false, kWideDynamicReturn,
                                          kInterleavedReturnScales ? kReturnTileColumns : 0,
                                          kExternalAProducer, kS64HT>(
-                                    matrixA, l2_weights, expert_b_base_l2, matrixA_scale, matrixB_scale,
+                                    matrixA, matrixB, 0, matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output, row_bound,
                                     math_warp_offset, L2_SHAPE_N, smem_l2_scale, a_lds_ht,
                                     &smem_bar_count, &smem_bar_sense, static_cast<int32_t>(n_col_base),
                                     smem_dst_row_ptr, dst_ptr_lds,
-                                    kWideDynamicReturn ? smem_l2_scale + kL2ScaleTableFloats : nullptr,
+                                    kWideDynamicReturn ? smem_l2_scale +
+                                        (kS64HT ? BLOCK_M : kL2ScaleTableFloats) : nullptr,
                                     combine_return, 0.0f, workspace.get_l2_tile_cursor_ptr(), &smem_tile_id);
                             };
                             auto dispatch_short_l2 = [&](auto n_tag, auto waves_tag) {
                                 if (valid_m <= 32) compute_short_l2(std::integral_constant<int, 32>{}, n_tag, waves_tag);
+                                else if (kS64HT && valid_m <= 48)
+                                    compute_short_l2(std::integral_constant<int, 48>{}, n_tag, waves_tag);
                                 else if (valid_m <= 64) compute_short_l2(std::integral_constant<int, 64>{}, n_tag, waves_tag);
                                 else if (kS64HT && valid_m <= 80) compute_short_l2(std::integral_constant<int, 80>{}, n_tag, waves_tag);
                                 else if (valid_m <= 96) compute_short_l2(std::integral_constant<int, 96>{}, n_tag, waves_tag);
@@ -2678,7 +3017,7 @@ void mega_moe_fp8_kernel_unified(
                                          kHTGroupSize, 64, kL2WideN, BLOCK_K,
                                          12, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
                                          kL2DirectScatter, kALdsCap, kUseInt8Combine>(
-                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
                                     l2_scheduler.get_num_tokens(expert_idx),
@@ -2694,7 +3033,7 @@ void mega_moe_fp8_kernel_unified(
                                          kHTGroupSize, BLOCK_M, kL2WideN, BLOCK_K,
                                          12, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
                                          kL2DirectScatter, kALdsCap, kUseInt8Combine>(
-                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
                                     l2_scheduler.get_num_tokens(expert_idx),
@@ -2712,7 +3051,7 @@ void mega_moe_fp8_kernel_unified(
                                          kHTGroupSize, 64, kL2TailN, BLOCK_K,
                                          8, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
                                          kL2DirectScatter, kALdsCap, kUseInt8Combine>(
-                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
                                     l2_scheduler.get_num_tokens(expert_idx),
@@ -2728,7 +3067,7 @@ void mega_moe_fp8_kernel_unified(
                                          kHTGroupSize, BLOCK_M, kL2TailN, BLOCK_K,
                                          8, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
                                          kL2DirectScatter, kALdsCap, kUseInt8Combine>(
-                                    matrixA, l2_weights, expert_b_base_l2,
+                                    matrixA, matrixB, 0,
                                     matrixA_scale, matrixB_scale,
                                     0, n_blk, valid_m, l2_output,
                                     l2_scheduler.get_num_tokens(expert_idx),
@@ -2750,8 +3089,9 @@ void mega_moe_fp8_kernel_unified(
                                  kHTGroupSize, BLOCK_M, BLOCK_N, BLOCK_K,
                                  kNumMathWarpsL2, kIsInt8, true, kAStagesHT, kRegOptTileKernel,
                                  kL2DirectScatter, kALdsBytes, kUseInt8Combine,
-                                 false, false, false, kFullRowScale>(
-                            matrixA, l2_weights, expert_b_base_l2,
+                                 false, false, false, kFullRowScale, false, false,
+                                 kStep5PackedScatter ? kReturnTileColumns : 0>(
+                            matrixA, matrixB, 0,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
                             l2_scheduler.get_num_tokens(expert_idx),
@@ -2767,24 +3107,20 @@ void mega_moe_fp8_kernel_unified(
                 } else {
                     // Same s_barrier mirror for the L2 GEMM stage barriers.
                     const int l2_epi_subtiles = kL2ShortRows
-                        ? (valid_m <= 32 ? 2 : valid_m <= 64 ? 4 : (kS64HT && valid_m <= 80) ? 5 : valid_m <= 96 ? 6 :
+                        ? (valid_m <= 32 ? 2 : (kS64HT && valid_m <= 48) ? 3 : valid_m <= 64 ? 4 : (kS64HT && valid_m <= 80) ? 5 : valid_m <= 96 ? 6 :
                            valid_m <= 112 ? 7 : 8)
                         : ((kUseL2W12X && BLOCK_M == 128 && valid_m <= 64) ? 4 : (BLOCK_M / 16));
-                    const bool l2_tail_band64 = !l2_wide_tile && kL2TailProducerEligible &&
-                        kS64HT && kL2PairA128 && l2_epi_subtiles >= 5 &&
-                        kALdsBytes >= 64 * 512 &&
-                        kSiluResultElems * sizeof(hip_bfloat16) >=
-                            (kL2ScaleTableFloats + 64 * 20) * sizeof(float);
+                    const bool l2_tail_band64 = kS64HT && !l2_wide_tile && kL2TailProducerEligible;
                     // Keep producer and consumer counts identical for the wide tail band.
                     constexpr int kCombineMSubtiles = CombineLayout::kBandRows / 16;
                     const int l2_epi_bars = l2_tail_band64
-                        ? 2 * ((l2_epi_subtiles + 3) / 4)
+                        ? 1
                         : (kUseInt8Combine
                             ? 2 * ((l2_epi_subtiles + kCombineMSubtiles - 1) / kCombineMSubtiles)
                             : 2 * l2_epi_subtiles);
                     const int l2_gemm_stage_bars = L2_SHAPE_K / BLOCK_K +
                         (kL2DirectScatter ? l2_epi_bars : 0);
-                    if (kL2TailProducerEligible && !l2_wide_tile && l2_epi_subtiles >= 4) {
+                    if (kL2TailProducerEligible && !l2_wide_tile && (kS64HT || l2_epi_subtiles >= 4)) {
                         constexpr uint32_t kKPair = 128;
                         constexpr uint32_t kRowsPerMatrixLoad = 16;
                         const uint32_t stage_bytes = l2_epi_subtiles * kRowsPerMatrixLoad * kKPair;
@@ -2803,16 +3139,16 @@ void mega_moe_fp8_kernel_unified(
                         };
                         if constexpr (kS64HT) {
                             auto load_pair = [&](uint32_t p) {
-                                issue_a(low_row,p);
-                                issue_a(high_row,p);
+                                issue_a(low_row, p);
+                                issue_a(high_row, p);
                             };
-                            constexpr int pairs=L2_SHAPE_K / kKPair;
+                            constexpr uint32_t pairs = L2_SHAPE_K / kKPair;
                             load_pair(0);
-                        #pragma unroll 18
+                            #pragma unroll
                             for (uint32_t p = 1; p < pairs; ++p) {
                                 load_pair(p);
-                                if (high_row<valid_m) wait_vmcnt_all_barrier_ht<2>();
-                                else if (low_row<valid_m) wait_vmcnt_all_barrier_ht<1>();
+                                if (high_row < valid_m) wait_vmcnt_all_barrier_ht<2>();
+                                else if (low_row < valid_m) wait_vmcnt_all_barrier_ht<1>();
                                 else wait_vmcnt_all_barrier_ht<0>();
                             }
                             wait_vmcnt_all_barrier_ht<0>();
@@ -2833,8 +3169,7 @@ void mega_moe_fp8_kernel_unified(
                 if constexpr (BLOCK_M >= 256) {
                     for (uint32_t r = thread_idx; r < valid_m; r += kNumThreads) {
                         const auto& meta = *workspace.get_token_src_metadata_ptr(m_idx + r);
-                        void* dst_ptr = slices.combine_token_buffer.get_data_buffer(
-                            meta.token_idx, meta.topk_idx);
+                        void* dst_ptr = output_slot(meta.token_idx, meta.topk_idx);
                         smem_dst_row_ptr[r] = reinterpret_cast<uint8_t*>(
                             return_row_base(sym_map_dst(dst_ptr, meta.rank_idx)));
                     }
@@ -2853,7 +3188,7 @@ void mega_moe_fp8_kernel_unified(
             if constexpr (kStagedReturn) {
                 if (combine_return != HTCombineReturn::Bf16) {
                     if constexpr (kLLPacked) {
-                        scatter_ll_l2_returns(reinterpret_cast<const float*>(smem_l2_out), n_col_base,
+                        scatter_ll_l2_returns<kMmacReturnOrder>(reinterpret_cast<const float*>(smem_l2_out), n_col_base,
                                               smem_dst_row_ptr, valid_m, kHidden);
                     } else if constexpr (!kHTDirectPacked) {
                         const uint32_t columns = kUseL2W12X
@@ -2862,7 +3197,7 @@ void mega_moe_fp8_kernel_unified(
                         const auto* tile = kLLGemm ? smem_l2_out :
                             l2_output + (kCompactL2Output ? 0u : n_col_base);
                         const uint32_t stride = kLLGemm ? BLOCK_N : kL2ScatterSrcStride;
-                        scatter_staged_l2_returns(
+                        scatter_staged_l2_returns<kMmacReturnOrder>(
                             tile, stride, columns, n_col_base, smem_dst_row_ptr,
                             valid_m, kHidden);
                     }
@@ -3102,14 +3437,22 @@ void mega_moe_fp8_kernel_unified(
     if constexpr (kStagedReturn) {
         if (combine_return != HTCombineReturn::Bf16) {
             if constexpr (kLLPacked) {
-                combine_ll_l2_returns<kHidden, kNumTopk>(y, &slices, num_tokens);
+                combine_ll_l2_returns<kHidden, kNumTopk, kMmacReturnOrder>(y, &slices, num_tokens);
             } else {
-                combine_staged_l2_returns(y, &slices, num_tokens, kHidden, kNumTopk);
+                combine_staged_l2_returns<kMmacReturnOrder>(y, &slices, num_tokens, kHidden, kNumTopk);
             }
             DG_PROF_TS(15);
             DG_PHASE(50, 0);
             return;
         }
+    }
+
+    if constexpr (kS64HT) {
+        combine_s64_l2_returns<kNumTopk>(y, slices, num_tokens,
+                                         sm_idx, warp_idx, lane);
+        DG_PROF_TS(15);
+        DG_PHASE(50, 0);
+        return;
     }
 
     // Combine: y[token] = sum_k(topk_weights[k] * combine[k, token, :])
@@ -3190,7 +3533,7 @@ void mega_moe_fp8_kernel_unified(
             const float* weights_in =
                 slices.input_topk_weights_buffer.get_data_buffer<float>(token_idx);
             const uint64_t fallback_addr = return_row_base(
-                slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k)) +
+                output_slot(token_idx, fallback_k)) +
                 static_cast<uint64_t>(lane) * kPackedVecBytes;
             float weights[kNumTopk];
             uint64_t src_addr[kNumTopk];
@@ -3202,7 +3545,7 @@ void mega_moe_fp8_kernel_unified(
                 // a strength-reduced offset and the select costs two cndmasks.
                 src_addr[k] = is_valid
                     ? return_row_base(
-                          slices.combine_token_buffer.get_data_buffer(token_idx, k)) +
+                          output_slot(token_idx, k)) +
                           static_cast<uint64_t>(lane) * kPackedVecBytes
                     : fallback_addr;
             }
@@ -3229,13 +3572,13 @@ void mega_moe_fp8_kernel_unified(
                 float sf_lo[kNumTopk];
                 float sf_hi[kNumTopk];
                 const uint8_t* fallback_row_base = static_cast<const uint8_t*>(
-                    slices.combine_token_buffer.get_data_buffer(token_idx, fallback_k));
+                    output_slot(token_idx, fallback_k));
                 #pragma unroll
                 for (uint32_t k = 0; k < kNumTopk; ++k) {
                     const bool is_valid = ((valid_mask >> k) & 1u) != 0u;
                     const uint64_t row_base = is_valid
                         ? return_row_base(
-                              slices.combine_token_buffer.get_data_buffer(token_idx, k))
+                              output_slot(token_idx, k))
                         : return_row_base(fallback_row_base);
                     const auto low_addr = row_base + scale_offset(combine_col / 64 + lane);
                     if (!kSplitPackedCombine || lane < kNumCombineGroups)
@@ -3279,30 +3622,24 @@ void mega_moe_fp8_kernel_unified(
                         for (uint32_t w = 0; w < kPackedVecBytes / 4; ++w) {
                             const int32_t word = buf[k][w];
                             if constexpr (kWideRowScale) {
-                                float q0, q1, q2, q3;
-                                asm("v_cvt_f32_i32_sdwa %0, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_0\n\t"
-                                    "v_cvt_f32_i32_sdwa %1, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_1\n\t"
-                                    "v_cvt_f32_i32_sdwa %2, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_2\n\t"
-                                    "v_cvt_f32_i32_sdwa %3, sext(%4) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3"
-                                    : "=&v"(q0), "=&v"(q1), "=&v"(q2), "=&v"(q3) : "v"(word));
-                                using Pair = vec<float, 2>;
-                                const Pair in_lo{q0, q1}, in_hi{q2, q3}, scale{eff_s, eff_s};
-                                Pair out_lo{acc[w * 4], acc[w * 4 + 1]}, out_hi{acc[w * 4 + 2], acc[w * 4 + 3]};
-                                asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_lo) : "v"(scale), "v"(in_lo));
-                                asm("v_pk_fma_f32 %0, %1, %2, %0" : "+&v"(out_hi) : "v"(scale), "v"(in_hi));
-                                acc[w * 4] = out_lo[0];
-                                acc[w * 4 + 1] = out_lo[1];
-                                acc[w * 4 + 2] = out_hi[0];
-                                acc[w * 4 + 3] = out_hi[1];
+                                accumulate_return_four(acc + w * 4, word, eff_s);
                             } else {
                                 const int32_t q0 = static_cast<int8_t>(word);
                                 const int32_t q1 = static_cast<int8_t>(word >> 8);
                                 const int32_t q2 = static_cast<int8_t>(word >> 16);
                                 const int32_t q3 = word >> 24;
-                                acc[w * 4 + 0] += eff_s * static_cast<float>(q0);
-                                acc[w * 4 + 1] += eff_s * static_cast<float>(q1);
-                                acc[w * 4 + 2] += eff_s * static_cast<float>(q2);
-                                acc[w * 4 + 3] += eff_s * static_cast<float>(q3);
+                                if constexpr (kStep5PackedScatter) {
+                                    // Match the staged reader's single rounding per routed slot.
+                                    acc[w * 4 + 0] = fmaf(eff_s, static_cast<float>(q0), acc[w * 4 + 0]);
+                                    acc[w * 4 + 1] = fmaf(eff_s, static_cast<float>(q1), acc[w * 4 + 1]);
+                                    acc[w * 4 + 2] = fmaf(eff_s, static_cast<float>(q2), acc[w * 4 + 2]);
+                                    acc[w * 4 + 3] = fmaf(eff_s, static_cast<float>(q3), acc[w * 4 + 3]);
+                                } else {
+                                    acc[w * 4 + 0] += eff_s * static_cast<float>(q0);
+                                    acc[w * 4 + 1] += eff_s * static_cast<float>(q1);
+                                    acc[w * 4 + 2] += eff_s * static_cast<float>(q2);
+                                    acc[w * 4 + 3] += eff_s * static_cast<float>(q3);
+                                }
                             }
                         }
                     }
@@ -3317,8 +3654,15 @@ void mega_moe_fp8_kernel_unified(
                     }
                     const uint64_t out_base =
                         i8_dst_addr0 + static_cast<uint64_t>(j_idx) * kDstStepBytes;
-                    gstore_nt_vec4(out_base, out0);
-                    if constexpr (!kSplitPackedCombine) gstore_nt_vec4(out_base + 16ull, out1);
+                    if constexpr (kMmacReturnOrder && kInterleavedReturnScales) {
+                        static_assert(kSplitPackedCombine);
+                        const uint64_t lane_base = out_base - lane * 16u;
+                        gstore_nt_vec4(lane_base + 2u * restored_return_column(lane * 8u),
+                                       restore_return_pairs(out0, lane));
+                    } else {
+                        gstore_nt_vec4(out_base, out0);
+                        if constexpr (!kSplitPackedCombine) gstore_nt_vec4(out_base + 16ull, out1);
+                    }
                 };
 
                 if constexpr (kNumTopk >= 8) {

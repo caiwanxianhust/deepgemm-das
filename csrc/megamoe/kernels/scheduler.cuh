@@ -373,23 +373,59 @@ expert_idx, nr,
         }
     }
 
-    // One prefix-sum lane per local expert on the 8 x 52 fast path.
+    // Each lane holds one expert's token count and inclusive M-panel prefix.
+    // Tickets increase monotonically within a CTA. Only advance a page when
+    // all 64 lanes have been passed, including pages containing empty experts.
+    struct ExpertPage {
+        uint32_t first, count, prefix, stop;
+    };
+
+    template <uint32_t Columns>
+    __device__ __forceinline__ ExpertPage expert_page(uint32_t first, uint32_t offset) const {
+        uint32_t count = 0;
+        #pragma unroll
+        for (uint32_t i = 0; i < kExpertsPerLane; ++i) {
+            if (first == i * kWarpSize && first + lane_id() < get_num_experts_per_rank())
+                count = stored_expert_counts[i];
+        }
+        uint32_t prefix = ceil_div_u32(count, BLOCK_M);
+        #pragma unroll
+        for (int step = 1; step < kWarpSize; step *= 2) {
+            const uint32_t lower = __shfl_up(prefix, step, kWarpSize);
+            if (lane_id() >= step) prefix += lower;
+        }
+        prefix += offset;
+        return {first, count, prefix, prefix * Columns};
+    }
+
+    template <uint32_t Columns>
+    __device__ __forceinline__ bool select_expert(ExpertPage& page, uint32_t tile) {
+        uint64_t done = __ballot(page.stop <= tile);
+        if constexpr (kExpertsPerLane > 1) {
+            while (done == ~0ull && page.first + kWarpSize < get_wave_expert_end_idx()) {
+                const uint32_t offset = __builtin_amdgcn_readlane(page.prefix, kWarpSize - 1);
+                page = expert_page<Columns>(page.first + kWarpSize, offset);
+                done = __ballot(page.stop <= tile);
+            }
+        }
+        if (done == ~0ull) return false;
+        const uint32_t local = __popcll(done);
+        current_local_expert_idx = page.first + local;
+        current_num_tokens = __builtin_amdgcn_readlane(page.count, local);
+        current_pool_block_offset =
+            __builtin_amdgcn_readlane(page.prefix, local) - get_current_num_m_blocks();
+        return true;
+    }
+
     template <uint32_t StageBlocks, typename Func>
     __device__ void for_each_l1_block_s64(uint32_t* cursor,
-                                              uint32_t* smem_tile_id,
-                                              Func&& func,
-                                              bool skip_fetch = false) {
+                                          uint32_t* smem_tile_id,
+                                          Func&& func,
+                                          bool skip_fetch = false) {
         if (!skip_fetch) {
             fetch_expert_recv_count();
         }
-        const uint32_t own_count = lane_id() < get_num_experts_per_rank() ? stored_expert_counts[0] : 0u;
-        uint32_t prefix = ceil_div_u32(own_count, BLOCK_M);
-        #pragma unroll
-        for (int step = 1; step < 64; step *= 2) {
-            const uint32_t lower = __shfl_up(prefix, step, 64);
-            if (lane_id() >= step) prefix += lower;
-        }
-        const uint32_t stop = prefix * kNumL1BlockNs;
+        auto page = expert_page<kNumL1BlockNs>(0, 0);
         current_local_expert_idx = 0;
         next_phase = BlockPhase::Linear1;
         const uint32_t wave_end = get_wave_expert_end_idx();
@@ -400,14 +436,16 @@ expert_idx, nr,
             }
             __syncthreads();
             const uint32_t global_tile = broadcast_lane0(*smem_tile_id);
-            const uint64_t done = __ballot(stop <= global_tile);
-            if (done == ~0ull) break;
-            current_local_expert_idx = __popcll(done);
-            current_num_tokens = __builtin_amdgcn_readlane(own_count, current_local_expert_idx);
+            if (!select_expert<kNumL1BlockNs>(page, global_tile)) break;
             const uint32_t num_m_blocks = get_current_num_m_blocks();
-            current_pool_block_offset = __builtin_amdgcn_readlane(prefix, current_local_expert_idx) - num_m_blocks;
             const uint32_t rem_tile = global_tile - current_pool_block_offset * kNumL1BlockNs;
-            if (__builtin_expect(num_m_blocks == 4, 1)) {
+            // When the first round ends inside an expert, start every N
+            // tile of its earliest panels before waiting for later rows.
+            const uint32_t first = global_tile - rem_tile;
+            if (first < kNumSMs && first + num_m_blocks * kNumL1BlockNs > kNumSMs) {
+                m_block_idx = rem_tile / kNumL1BlockNs;
+                n_block_idx = rem_tile % kNumL1BlockNs;
+            } else if (__builtin_expect(num_m_blocks == 4, 1)) {
                 n_block_idx = rem_tile >> 2;
                 m_block_idx = rem_tile & 3;
             } else if (__builtin_expect(num_m_blocks > StageBlocks, 0)) {
@@ -423,38 +461,27 @@ expert_idx, nr,
         }
     }
 
-    // The FP8 return epilogue fetches the subsequent ticket before scattering.
+    // The INT8 scatter prefetches the next ticket and publishes it at
+    // the final scale barrier. Only the initial ticket needs a separate barrier.
     template <typename Func>
     __device__ void for_each_l2_block_s64(uint32_t* cursor,
-                                              uint32_t* smem_tile_id,
-                                              Func&& func) {
-        const uint32_t own_count = lane_id() < get_num_experts_per_rank() ? stored_expert_counts[0] : 0u;
-        uint32_t prefix = ceil_div_u32(own_count, BLOCK_M);
-        #pragma unroll
-        for (int step = 1; step < 64; step *= 2) {
-            const uint32_t lower = __shfl_up(prefix, step, 64);
-            if (lane_id() >= step) prefix += lower;
-        }
-        const uint32_t stop = prefix * kNumL2BlockNs;
+                                          uint32_t* smem_tile_id,
+                                          Func&& func) {
+        auto page = expert_page<kNumL2BlockNs>(0, 0);
         current_local_expert_idx = 0;
         next_phase = BlockPhase::Linear2;
         const uint32_t wave_end = get_wave_expert_end_idx();
-            if (threadIdx.x == 0) {
-                *smem_tile_id = __hip_atomic_fetch_add(
-                    cursor, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            }
-
+        if (threadIdx.x == 0) {
+            *smem_tile_id = __hip_atomic_fetch_add(
+                cursor, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
         while (current_local_expert_idx < wave_end) {
-            __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-            __builtin_amdgcn_sched_barrier(0);
             const uint32_t global_tile = broadcast_lane0(*smem_tile_id);
-            const uint64_t done = __ballot(stop <= global_tile);
-            if (done == ~0ull) break;
-            current_local_expert_idx = __popcll(done);
-            current_num_tokens = __builtin_amdgcn_readlane(own_count, current_local_expert_idx);
+            if (!select_expert<kNumL2BlockNs>(page, global_tile)) break;
             const uint32_t num_m_blocks = get_current_num_m_blocks();
-            current_pool_block_offset = __builtin_amdgcn_readlane(prefix, current_local_expert_idx) - num_m_blocks;
             const uint32_t rem_tile = global_tile - current_pool_block_offset * kNumL2BlockNs;
             if (__builtin_expect(num_m_blocks == 4, 1)) {
                 n_block_idx = rem_tile >> 2;

@@ -238,7 +238,7 @@ uint64_t get_local_buffer_total_bytes(
     // Local sync workspace (grid sync, send count, L1/L2 arrival, quant_done,
     // token_src_metadata) occupies the head of the local buffer.
     uint64_t offset = workspace.get_local_num_bytes();
-    if (num_sms == 64 && !workspace.has_l1_ring &&
+    if (num_sms == 64 &&
         align_ht_data_sections(num_ranks, num_experts, num_max_tokens_per_rank,
                                              num_topk, hidden, intermediate_hidden))
         offset = align_u64(offset, 128);
@@ -330,7 +330,7 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
     const uint32_t num_max_pool_tokens = workspace.num_max_pool_blocks * kMinCandidateBlockM;
 
     // --- IPC (P2P) region: slice from ipc_workspace_base ---
-    const bool pad_data = num_sms == 64 && !workspace.has_l1_ring &&
+    const bool pad_data = num_sms == 64 &&
         align_ht_data_sections(num_ranks, num_experts, num_max_tokens_per_rank,
                                              num_topk, hidden, intermediate_hidden);
     uint8_t* ipc_ptr = static_cast<uint8_t*>(workspace.get_end_ptr());

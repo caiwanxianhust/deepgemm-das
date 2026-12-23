@@ -1,15 +1,15 @@
-"""Graph replay regression for V4.1 EPLB decode with fixed expert placement.
+"""Graph replay regression for V4.1 decode with fixed expert placement.
 
 Run one shape, capacity and route per process group, for example
 
     MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 MEGAMOE_W8A8_DECODE_INTERLEAVE=1 \
     MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1 DG_MAX_TOKENS=4096 \
     DG_TOKEN_COUNTS=0,1,16,31,32,33,96,256 DG_HOT_MULT=2 \
-    python3 test_mega_moe_decode_interleaved.py 6
+    python3 test_mega_moe_decode_interleaved.py 6 --experts-per-rank 67
 
 Unset COMPACT_CARRIER to test full-byte packing. The ordinary pair32 result
-is the bitwise oracle. Use test_mega_moe_fp8.py for the framework reference
-and timing.
+is the bitwise oracle. Add --grouped to exercise exact per-fragment tables.
+Use test_mega_moe_fp8.py for the framework reference and timing.
 """
 
 import argparse
@@ -20,7 +20,26 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _packed_weights(experts, rank, compact):
+def _grouped_weights(w):
+    # Cover both grids, all their six-bit-compatible scales,
+    # positive and negative zero, and ambiguous (all zero) fragments.
+    tables = []
+    for grid in ((97, 105, 110, 113, 118, 121, 126), (102, 110, 114, 118, 122, 126, 130)):
+        for shift in range(0, 40, 8):
+            row = [0] + [x - shift for x in grid if x - shift < 128]
+            assert all(x & 0x47 in (0, 0x41, 0x42, 0x46) for x in row)
+            tables.append((row + [0] * 8)[:8])
+    tables.append([0] * 8)
+    lut = torch.tensor(tables, device=w.device, dtype=torch.uint8)
+    width = 32
+    for expert in w:
+        n, k = expert.shape
+        groups = torch.randint(len(tables), (n, k // width, 1), device=w.device)
+        codes = torch.randint(16, (n, k // width, width), device=w.device, dtype=torch.uint8)
+        expert.view(n, -1, width).copy_(lut[groups, (codes & 7).long()] | ((codes & 8) << 4))
+
+
+def _packed_weights(experts, rank, compact, grouped):
     from deepgemm.group_gemm_weight_pack import pack_fp8_weight_pair32
     from deepgemm.mega import compact_fp8_decode_weights, transform_weights_for_mega_moe
     from deepgemm.mega.mega_moe import _decode_payload
@@ -32,8 +51,11 @@ def _packed_weights(experts, rank, compact):
     tensors, scales = [], []
     for n, k in ((4608, 5120), (5120, 2304)):
         w = torch.empty((experts, n, k), device=device, dtype=torch.uint8)
-        for expert in w:
-            expert.copy_(lut[torch.randint(len(codes), (n, k), device=device)])
+        if grouped:
+            _grouped_weights(w)
+        else:
+            for expert in w:
+                expert.copy_(lut[torch.randint(len(codes), (n, k), device=device)])
         tensors.append(w.view(torch.float8_e4m3fn))
         # Deliberately exercise a contiguous, non-vector-aligned scale view.
         sf = torch.rand(experts * n + 1, device=device)[1:].view(experts, n)
@@ -42,7 +64,9 @@ def _packed_weights(experts, rank, compact):
     plain = tuple(pack_fp8_weight_pair32(w.clone()) for w in tensors)
     carrier = transform_weights_for_mega_moe(*tensors)
     payload = tuple(_decode_payload(w) for w in carrier)
-    assert all(w.shape[-4:] == (4, 2, 16, 12 if compact else 16) for w in payload)
+    striped = grouped
+    tag = (8, 2, 8) if striped else (8, 1, 16) if grouped else (4, 2, 16)
+    assert all(w.shape[-4:] == (*tag, 12 if compact else 16) for w in payload)
     # The model loader retains an alias of the storage via Parameter.data.
     aliases = []
     for w, src, expected, original in zip(carrier, tensors, payload, plain):
@@ -61,7 +85,7 @@ def _packed_weights(experts, rank, compact):
         aliases.append(alias)
 
     direct = compact_fp8_decode_weights(*plain)
-    assert all(w.shape[-4:] == (4, 2, 16, 12) for w in direct)
+    assert all(w.shape[-4:] == (*tag, 12) for w in direct)
     recoded = compact_fp8_decode_weights(*aliases)
     for a, b in zip(direct, recoded):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
@@ -75,24 +99,86 @@ def _packed_weights(experts, rank, compact):
         assert all(a is b for a, b in zip(fallback, plain))
         byte.copy_(saved)
 
+    if grouped:
+        from deepgemm.mega import _C
+
+        # Non-table FP8 bytes, including NaNs, must survive the ordinary
+        # eight-bit fallback exactly. Do not send NaNs into the GEMM.
+        for i in (0, 1):
+            raw = tensors[i].view(torch.uint8).view(-1)[-256:]
+            saved = raw.clone()
+            raw.copy_(torch.arange(256, device=device).byte())
+            before = raw.clone()
+            failed = transform_weights_for_mega_moe(*tensors)
+            assert torch.equal(raw, before)
+            for j, w in enumerate(failed):
+                w = _decode_payload(w)
+                assert w.shape[-4:] == (4, 2, 16, 16)
+                src = pack_fp8_weight_pair32(tensors[j].clone()) if i == j else plain[j]
+                expected = _C._pack_interleaved_decode(src, False)
+                assert torch.equal(w.view(torch.uint8), expected.view(torch.uint8))
+            raw.copy_(saved)
+
     # Mix ordinary, full-byte and compact buffers within a process group.
     mixed = (plain, aliases, direct)[rank % 3]
     layouts = [plain, aliases, direct, mixed]
+    if striped:
+        legacy = tuple(_C._pack_grouped_decode(w, legacy=True) for w in tensors)
+        assert all(w.shape[3:] == (8, 1, 16, 16) for w in legacy)
+        legacy_compact = compact_fp8_decode_weights(*legacy)
+        try:
+            compact_fp8_decode_weights(legacy_compact[0], direct[1])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mixed grouped layout versions were accepted")
+        # All grids must interoperate, even when only one peer can push.
+        layouts.extend((plain, legacy, plain, aliases if rank == 0 else legacy_compact))
+
+        # Both K16 fragments can be encoded, but no table contains both
+        # 126 and 65. Either weight must force both back to K16 selectors.
+        bad = rank % 2
+        pair = tensors[bad].view(torch.uint8)[-1, -1, -32:]
+        saved = pair.clone()
+        pair[:16] = 126
+        pair[16:] = 65
+        reference = list(plain)
+        reference[bad] = pack_fp8_weight_pair32(tensors[bad].clone())
+        fallback = transform_weights_for_mega_moe(*tensors)
+        assert all(_decode_payload(w).shape[3:6] == (8, 1, 16) for w in fallback)
+        layouts.extend((reference, fallback))
+        pair.copy_(saved)
     if compact:
         # Let the real load-time encoder reject a single byte in L1 or L2
         # on odd ranks. Both matrices must then retain all eight bits there.
         if rank % 2:
             bad = (rank // 2) % 2
-            tensors[bad].view(torch.uint8)[0, 0, 0] = 0x3D
+            marker = tensors[bad].view(torch.uint8)[0, 0, :1]
+            saved = marker.clone()
+            marker.fill_(0x3D)
             reference = list(plain)
             reference[bad] = pack_fp8_weight_pair32(tensors[bad].clone())
             raw = transform_weights_for_mega_moe(*tensors)
             fallback = tuple(w.view_as(v) for w, v in zip(raw, plain))
             assert all(_decode_payload(w).shape[-4:] == (4, 2, 16, 16) for w in fallback)
             assert all(a is b for a, b in zip(compact_fp8_decode_weights(*fallback), fallback))
+            marker.copy_(saved)
         else:
             reference, fallback = plain, aliases
         layouts.extend((reference, fallback))
+    if grouped:
+        # A valid local table may contain bytes outside the legacy palette.
+        # The public six-bit API must reject the pair without modifying it.
+        bad = rank % 2
+        tensors[bad].view(torch.uint8)[-1, -1, -32:] = 57
+        reference = list(plain)
+        reference[bad] = pack_fp8_weight_pair32(tensors[bad].clone())
+        raw = transform_weights_for_mega_moe(*tensors)
+        outside = (1, 16, 8, 16) if striped else (1, 8, 16, 16)
+        assert _decode_payload(raw[bad]).shape[3:] == outside
+        assert _decode_payload(raw[1 - bad]).shape[3:] == (*tag, 16)
+        assert all(a is b for a, b in zip(compact_fp8_decode_weights(*raw), raw))
+        layouts.extend((reference, raw))
     return [tuple(zip(weights, scales)) for weights in layouts]
 
 
@@ -112,24 +198,41 @@ def _routes(rank, counts, topk, experts):
                   f"MULT={rows[0].item() * world / rows.sum().item():.4f}x", flush=True)
     else:
         dest = slot % world
-    # Restrict to topk local experts so a hot expert overflows the fixed
-    # 32/96-row reservation even with small batches.
-    ids = (dest * experts + slot % topk).view(-1, topk)
+    # Use the final experts to exercise a partial slab and the last fold
+    # slot, including replay when a hot expert exceeds its row reservation.
+    ids = (dest * experts + (experts - topk) + slot % topk).view(-1, topk)
     weights = torch.randn(ids.shape, device=device).softmax(dim=-1)
     return ids, weights
 
 
-def _worker(rank, topk, counts, capacity):
+def _boundary_routes(rank, counts, topk, experts, ids):
+    # Give each rank exactly the same per-expert row counts. Cycling the
+    # destination rank on every slot keeps all live ids in a token distinct.
+    # Keep each fixed reservation and its overflow in separate replays.
+    world = len(counts)
+    start = sum(counts[:rank]) * topk
+    for rows in ((15, 16, 17, 31, 32, 33), (47, 48, 49, 63, 64),
+                 (65, 95, 96), (97, 1, 16, 32, 48), (127, 128, 129)):
+        if sum(counts) * topk < sum(rows) * world:
+            continue
+        slots = [dest * experts + expert for expert, n in enumerate(rows)
+                 for _ in range(n) for dest in range(world)]
+        local = slots[start:start + ids.numel()]
+        case = torch.full_like(ids, -1)
+        case.view(-1)[:len(local)] = ids.new_tensor(local)
+        yield rows, case
+
+
+def _worker(rank, topk, counts, capacity, experts, grouped):
     import deepgemm.mega as mega
 
     torch.cuda.set_device(rank)
     torch.manual_seed(int(os.getenv("DG_SEED", "20261208")) + rank)
     dist.init_process_group("nccl", rank=rank, world_size=len(counts))
-    experts = 52 if topk == 6 else 20
     buf = mega.get_symm_buffer_for_mega_moe(
         dist.group.WORLD, experts * len(counts), capacity, topk, 5120, 2304)
     assert buf.decode
-    layouts = _packed_weights(experts, rank, os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1")
+    layouts = _packed_weights(experts, rank, os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1", grouped)
     x = torch.randn((counts[rank], 5120), device=rank, dtype=torch.bfloat16)
     ids, weights = _routes(rank, counts, topk, experts)
     outputs = [torch.empty_like(x) for _ in layouts]
@@ -150,6 +253,21 @@ def _worker(rank, topk, counts, capacity):
     with torch.cuda.graph(graph, stream=stream):
         run()
 
+    def check_replay(step, empty=False):
+        for y in outputs:
+            y.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.isfinite(outputs[0]).all()
+        if empty:
+            assert not outputs[0].count_nonzero()
+        for label, out in zip(("alias", "compact", "mixed"), outputs[1:4]):
+            assert torch.equal(out.view(torch.uint8), outputs[0].view(torch.uint8)), (rank, label, step)
+        for i in range(4, len(outputs), 2):
+            assert torch.isfinite(outputs[i]).all()
+            assert torch.equal(outputs[i].view(torch.uint8), outputs[i + 1].view(torch.uint8)), (
+                rank, "rank-local fallback", i, step)
+
     initial = ids.clone()
     for step in range(12):
         ids.copy_(initial)
@@ -157,19 +275,13 @@ def _worker(rank, topk, counts, capacity):
             ids[:, 1:] = -1  # Keep the nonzero scores and stale combine data.
         elif step % 3 == 2:
             ids.fill_(-1)
-        for y in outputs:
-            y.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.isfinite(outputs[0]).all()
-        if step % 3 == 2:
-            assert not outputs[0].count_nonzero()
-        for label, out in zip(("alias", "compact", "mixed"), outputs[1:4]):
-            assert torch.equal(out.view(torch.uint8), outputs[0].view(torch.uint8)), (rank, label, step)
-        if len(outputs) == 6:
-            assert torch.isfinite(outputs[4]).all()
-            assert torch.equal(outputs[4].view(torch.uint8), outputs[5].view(torch.uint8)), (
-                rank, "rank-local fallback", step)
+        check_replay(step, empty=step % 3 == 2)
+    if grouped and len(counts) == 8 and topk == 6 and max(counts) >= 128:
+        for rows, case in _boundary_routes(rank, counts, topk, experts, ids):
+            ids.copy_(case)
+            check_replay(rows)
+            if rank == 0:
+                print(f"[interleaved] rows per expert on each rank={rows} PASS", flush=True)
     dist.barrier()
     buf.destroy()
     dist.destroy_process_group()
@@ -179,11 +291,20 @@ def _worker(rank, topk, counts, capacity):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("topk", type=int, choices=(3, 6))
+    parser.add_argument("--experts-per-rank", type=int, help="defaults to the EPLB topology")
+    parser.add_argument("--grouped", action="store_true", help="generate weights with exact local FP8 tables")
     args = parser.parse_args()
+    experts = args.experts_per_rank
+    if experts is None:
+        experts = 52 if args.topk == 6 else 20
+    if not args.topk <= experts <= 256:
+        parser.error("this routing fixture needs topk to 256 experts per rank")
+    if args.grouped and os.getenv("MEGAMOE_W8A8_DECODE_GROUPED") == "0":
+        parser.error("--grouped requires the grouped encoder")
     counts = tuple(map(int, os.getenv("DG_TOKEN_COUNTS", "0,1,8,16,24,30,31,32").split(",")))
     capacity = int(os.getenv("DG_MAX_TOKENS", str(max(1, max(counts)))))
     assert len(counts) in (4, 8) and min(counts) >= 0 and capacity >= max(1, max(counts))
     assert os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1"
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29500")
-    mp.spawn(_worker, args=(args.topk, counts, capacity), nprocs=len(counts), join=True)
+    mp.spawn(_worker, args=(args.topk, counts, capacity, experts, args.grouped), nprocs=len(counts), join=True)
