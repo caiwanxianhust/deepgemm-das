@@ -32,6 +32,10 @@ csrc/**/*.hip
 csrc/**/*_hip.cuh
 csrc/**/*_hip.hpp
 csrc/**/*_hip.h
+csrc/**/*_hip.cpp
+
+# Built C++/HIP extensions
+deepgemm/**/*.so
 
 # Ignore output .csv files.
 op_test/*.csv
