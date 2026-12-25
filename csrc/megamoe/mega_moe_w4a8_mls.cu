@@ -388,6 +388,7 @@ static void w4a8_mls_launch(
     // Pull CTA count heuristics validated on gfx938 B2B sweeps + small-IH regime scaling
     const bool is_v41 = (hidden == 5120 && ih == 2304 && (num_topk == 6 || num_topk == 3));
     const bool is_v42 = (hidden == 6144 && ih == 2048 && num_topk == 8);
+    const bool is_hy4_flash = (hidden == 1536 && ih == 1536 && num_topk == 16);
     const int def_p     = is_v41 ? 24
                         : is_v42 ? ((T <= 512) ? 16 : 24)
                         : (ih <= 1536 ? ((T <= 512) ? 16 : 32) : ((T <= 512) ? 16 : 24));
@@ -550,6 +551,17 @@ static void w4a8_mls_launch(
         } else {
             launch_inst(w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, true>);
         }
+    } else if (!force_generic && is_hy4_flash) {
+        // HY4-flash-channel fast path: H=1536, IH=1536, topk=16
+        if (!fast_math) {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 0, false, false>);
+        } else if (use_bm96) {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 0, true, true>);
+        } else if (l1_sched == 1) {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 1, false, true>);
+        } else {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 0, false, true>);
+        }
     } else {
         // Generic runtime-dimension path: ANY H, IH % 256 == 0, topk in [1, 32]
         if (!fast_math) {
@@ -583,6 +595,10 @@ static pybind11::dict w4a8_mls_query_occupancy() {
     q("v42_bm128_fm1",        w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, true>);
     q("v42_bm96_fm1",         w4a8_mls_fused_kernel<6144, 2048, 8, 0, true,  true>);
     q("v42_bm128_fm0",        w4a8_mls_fused_kernel<6144, 2048, 8, 0, false, false>);
+    q("hy4_flash_sched0_fm1", w4a8_mls_fused_kernel<1536, 1536, 16, 0, false, true>);
+    q("hy4_flash_sched1_fm1", w4a8_mls_fused_kernel<1536, 1536, 16, 1, false, true>);
+    q("hy4_flash_bm96_fm1",   w4a8_mls_fused_kernel<1536, 1536, 16, 0, true,  true>);
+    q("hy4_flash_sched0_fm0", w4a8_mls_fused_kernel<1536, 1536, 16, 0, false, false>);
     q("generic_sched0_fm1",   w4a8_mls_fused_kernel<0,    0,    0, 0, false, true>);
     q("generic_bm96_fm1",     w4a8_mls_fused_kernel<0,    0,    0, 0, true,  true>);
     q("generic_sched1_fm1",   w4a8_mls_fused_kernel<0,    0,    0, 1, false, true>);

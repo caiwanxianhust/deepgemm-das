@@ -105,7 +105,7 @@ __device__ __forceinline__ void rank_barrier_wave0(
 //       * IH <= 2560: 1-pass double-buffered with static_for<5> (0 spill)
 //       * IH >  2560: 2-pass streaming (4 VGPR, supports arbitrary IH % 256 == 0)
 // ============================================================================
-template <int kIH>
+template <int kIH, bool Twin = false>
 __device__ __forceinline__ void fast_fullrow_bf16_to_i8_sfrsum(
     const uint16_t* __restrict__ bf16_in,
     int8_t* __restrict__ i8_out,
@@ -124,7 +124,7 @@ __device__ __forceinline__ void fast_fullrow_bf16_to_i8_sfrsum(
     if (row0 >= r_end) return;
 
     if constexpr (kIH > 0) {
-        constexpr int kIters = (kIH + 511) / 512;  // 4 (IH=2048), 5 (IH=2304)
+        constexpr int kIters = (kIH + 511) / 512;  // 3 (IH=1536), 4 (IH=2048), 5 (IH=2304)
         constexpr bool kExact512 = (kIH % 512 == 0);
 
         auto ld_row = [&](int r, u32x4_t (&dst)[kIters]) {
@@ -142,7 +142,10 @@ __device__ __forceinline__ void fast_fullrow_bf16_to_i8_sfrsum(
         };
 
         auto wait_row = [&](u32x4_t (&buf)[kIters]) {
-            if constexpr (kIters == 4) {
+            if constexpr (kIters == 3) {
+                asm volatile("s_waitcnt vmcnt(0)\n"
+                             : "+v"(buf[0]), "+v"(buf[1]), "+v"(buf[2]) :: "memory");
+            } else if constexpr (kIters == 4) {
                 asm volatile("s_waitcnt vmcnt(0)\n"
                              : "+v"(buf[0]), "+v"(buf[1]), "+v"(buf[2]), "+v"(buf[3]) :: "memory");
             } else {
@@ -152,6 +155,61 @@ __device__ __forceinline__ void fast_fullrow_bf16_to_i8_sfrsum(
             __builtin_amdgcn_sched_barrier(0);
         };
 
+        if constexpr (Twin) {
+            static_assert(kIH == 1536);
+            // Each wave owns every fourth row. A short tail reuses the last valid load.
+            auto convert = [&](int row, const u32x4_t (&cur)[kIters]) {
+                uint32_t max_pk = 0u;
+                #pragma unroll
+                for (int it = 0; it < kIters; ++it) {
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        uint32_t m = cur[it][k] & mask7f;
+                        asm volatile("v_pk_max_u16 %0, %0, %1\n" : "+v"(max_pk) : "v"(m));
+                    }
+                }
+                #pragma unroll
+                for (int off = 32; off >= 1; off >>= 1) {
+                    uint32_t other = __shfl_xor(max_pk, off);
+                    asm volatile("v_pk_max_u16 %0, %0, %1\n" : "+v"(max_pk) : "v"(other));
+                }
+                const float amax = __uint_as_float(max(max_pk & 0xffffu, max_pk >> 16) << 16);
+                const float scale = fmaxf(amax, 1.0e-10f) * (1.0f / 127.0f);
+                const float inv_s = __frcp_rn(scale);
+
+                int32_t rsum = 0;
+                int8_t* r_out = i8_out + int64_t(row) * kIH;
+                #pragma unroll
+                for (int it = 0; it < kIters; ++it) {
+                    const int col = it * 512 + lane_id * 8;
+                    if (kExact512 || col < kIH) {
+                        const u32x4_t& v = cur[it];
+                        uint32_t lo = pack_f32x4_to_i8x4_sum(
+                            bf16_bits_to_f32(v[0] & 0xffffu), bf16_bits_to_f32(v[0] >> 16),
+                            bf16_bits_to_f32(v[1] & 0xffffu), bf16_bits_to_f32(v[1] >> 16), inv_s, sp0, sp1, rsum);
+                        uint32_t hi = pack_f32x4_to_i8x4_sum(
+                            bf16_bits_to_f32(v[2] & 0xffffu), bf16_bits_to_f32(v[2] >> 16),
+                            bf16_bits_to_f32(v[3] & 0xffffu), bf16_bits_to_f32(v[3] >> 16), inv_s, sp0, sp1, rsum);
+                        gst_u64(r_out + col, uint64_t(lo) | (uint64_t(hi) << 32));
+                    }
+                }
+                rsum = wave_reduce_sum_i32(rsum);
+                if (lane_id == 0) {
+                    const uint64_t pk = uint64_t(__float_as_uint(scale)) | (uint64_t(uint32_t(rsum)) << 32);
+                    gst_u64(qs_sfrsum_out + row, pk);
+                }
+            };
+            for (int row = row0; row < r_end; row += 8) {
+                u32x4_t first[kIters], second[kIters];
+                ld_row(row, first);
+                ld_row(min(row + 4, r_end - 1), second);
+                asm volatile("s_waitcnt vmcnt(0)" : "+v"(first[0]), "+v"(first[1]), "+v"(first[2]),
+                             "+v"(second[0]), "+v"(second[1]), "+v"(second[2]) :: "memory");
+                convert(row, first);
+                if (row + 4 < r_end) convert(row + 4, second);
+            }
+            return;
+        }
         u32x4_t cur[kIters], nxt[kIters];
         ld_row(row0, cur);
         wait_row(cur);
@@ -603,7 +661,7 @@ __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
 //     supporting arbitrary H >= 256 (H % 256 == 0) with 0 scratch spill and
 //     exact 1.00-RTT for all H <= 6144.
 // ============================================================================
-template <int kH>
+template <int kH, bool Pair>
 __device__ __forceinline__ void run_pull_dyn_1rtt(
     const uint64_t* s_peers_u,
     const uint32_t* smem_rcnt,
@@ -690,6 +748,90 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
     uint32_t tok_idx = 0u, chunk_end = 0u;
     if (!claim_chunk(tok_idx, chunk_end)) return;
 
+    if constexpr (Pair) {
+        static_assert(kH == 1536 && kPullChunk % 2 == 0);
+        struct Route {
+            int row;
+            uint32_t block, meta;
+            const uint8_t* peer;
+        };
+        struct Data {
+            intx4 lo;
+            dword2_t hi;
+            uint64_t sf;
+        };
+        auto route = [&](uint32_t idx, Route& r) {
+            uint32_t pos;
+            resolve_tok(idx, r.row, r.block, r.peer, pos);
+            uint64_t ptr = reinterpret_cast<uint64_t>(r.peer + u_off.off_send_packed) + pos * 4ull;
+            asm volatile("global_load_dword %0, %1, off glc slc" : "=&v"(r.meta) : "v"(ptr) : "memory");
+        };
+        auto load = [&](const Route& r, Data& x) {
+            uint32_t tok = (r.meta >> kMetaTokShift) & kMetaTokMask;
+            const uint8_t* src = r.peer + u_off.off_in_i8 + uint64_t(tok) * kH;
+            asm volatile("global_load_dwordx4 %0, %1, off glc slc" : "=&v"(x.lo) : "v"(src + lane_id * 16) : "memory");
+            asm volatile("global_load_dwordx2 %0, %1, off glc slc" : "=&v"(x.hi) : "v"(src + 1024 + lane_id * 8) : "memory");
+            x.sf = 0;
+            if (lane_id == 0) {
+                asm volatile("global_load_dwordx2 %0, %1, off glc slc" : "+v"(x.sf) : "v"(r.peer + u_off.off_in_sfrsum + tok * 8ull) : "memory");
+            }
+        };
+        auto store = [&](const Route& r, const Data& x) {
+            int8_t* dst = l1_a_i8_ptr + uint64_t(r.row) * kH;
+            asm volatile("global_store_dwordx4 %0, %1, off slc" :: "v"(dst + lane_id * 16), "v"(x.lo) : "memory");
+            asm volatile("global_store_dwordx2 %0, %1, off slc" :: "v"(dst + 1024 + lane_id * 8), "v"(x.hi) : "memory");
+            if (lane_id == 0) {
+                asm volatile("global_store_dwordx2 %0, %1, off slc" :: "v"(l1_a_sfrsum_ptr + r.row), "v"(x.sf) : "memory");
+                asm volatile("global_store_dword %0, %1, off slc" :: "v"(l1_meta_ptr + r.row), "v"(r.meta) : "memory");
+            }
+        };
+        auto release = [&](uint32_t block) {
+            if (lane_id == 0)
+                __hip_atomic_fetch_add(blk_arrived_ptr + block, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        };
+        Route a{}, b{};
+        route(tok_idx, a);
+        bool two = tok_idx + 1 < chunk_end;
+        if (two) route(tok_idx + 1, b);
+        asm volatile("s_waitcnt vmcnt(0)" : "+v"(a.meta), "+v"(b.meta) :: "memory");
+        uint32_t prev_a = 0, prev_b = 0;
+        bool pending = false;
+        while (true) {
+            uint32_t next = tok_idx + 2;
+            bool more = next < chunk_end || claim_chunk(next, chunk_end);
+            Route c{}, d{};
+            Data x{}, y{};
+            load(a, x);
+            if (two) load(b, y);
+            if (more) route(next, c);
+            bool next_two = more && next + 1 < chunk_end;
+            if (next_two) route(next + 1, d);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0)" : "+v"(x.lo), "+v"(x.hi), "+v"(x.sf),
+                         "+v"(y.lo), "+v"(y.hi), "+v"(y.sf), "+v"(c.meta), "+v"(d.meta) :: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            if (pending) {
+                release(prev_a);
+                release(prev_b);
+            }
+            store(a, x);
+            if (two) store(b, y);
+            if (!more) {
+                asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+                release(a.block);
+                if (two) release(b.block);
+                return;
+            }
+            // Only the final chunk can have a single remaining row.
+            pending = true;
+            prev_a = a.block;
+            prev_b = b.block;
+            a = c;
+            b = d;
+            two = next_two;
+            tok_idx = next;
+        }
+    }
     int pool_row = 0;
     uint32_t gblk = 0u, pack_idx = 0u;
     const uint8_t* peer = nullptr;
@@ -702,7 +844,7 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
                      : "=&v"(packed) : "v"(p_addr) : "memory");
     }
 
-    if constexpr (kH > 0) {
+    if constexpr (kH > 0 && (kH % 1024) == 0) {
         constexpr int kChunks1024 = kH / 1024;  // 5 (H=5120) or 6 (H=6144)
         bool has_pend = false;
         uint32_t pend_gblk = 0u, pend_meta = 0u;
@@ -787,6 +929,105 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
             pend_dst_base = reinterpret_cast<uint64_t>(l1_a_i8_ptr + int64_t(pool_row) * kH + lane_id * 16);
             #pragma unroll
             for (int c = 0; c < kChunks1024; ++c) pend_buf[c] = next_buf[c];
+            pend_sfrsum = next_sfrsum;
+            pend_meta = packed;
+            pend_pool_row = pool_row;
+            pend_gblk = gblk;
+            has_pend = true;
+            if (!has_next) break;
+            tok_idx = nxt_tok_idx;
+            pool_row = nxt_pool_row;
+            gblk = nxt_gblk;
+            peer = nxt_peer;
+            packed = nxt_packed;
+        }
+
+        store_pend();
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt vmcnt(0)\n" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+        release_pend();
+    } else if constexpr (kH == 1536) {
+        // H = 1536: 1024 B (dwordx4, 64 lanes x 16 B) + 512 B (dwordx2, 64 lanes x 8 B),
+        // fully coalesced and unpredicated. Same pending/release protocol as kChunks1024.
+        bool has_pend = false;
+        uint32_t pend_gblk = 0u, pend_meta = 0u;
+        int pend_pool_row = 0;
+        uint64_t pend_sfrsum = 0ull, pend_dst_base = 0ull, pend_dst_base1 = 0ull;
+        intx4 pend_buf0;
+        dword2_t pend_buf1;
+
+        auto store_pend = [&]() {
+            if (!has_pend) return;
+            asm volatile("global_store_dwordx4 %0, %1, off slc\n"
+                         :: "v"(pend_dst_base), "v"(pend_buf0) : "memory");
+            asm volatile("global_store_dwordx2 %0, %1, off slc\n"
+                         :: "v"(pend_dst_base1), "v"(pend_buf1) : "memory");
+            if (lane_id == 0) {
+                const uint64_t sf_d = reinterpret_cast<uint64_t>(l1_a_sfrsum_ptr + pend_pool_row);
+                const uint64_t mt_d = reinterpret_cast<uint64_t>(l1_meta_ptr + pend_pool_row);
+                asm volatile("global_store_dwordx2 %0, %1, off slc\n" :: "v"(sf_d), "v"(pend_sfrsum) : "memory");
+                asm volatile("global_store_dword %0, %1, off slc\n"   :: "v"(mt_d), "v"(pend_meta)   : "memory");
+            }
+        };
+        auto release_pend = [&]() {
+            if (has_pend && lane_id == 0) {
+                __hip_atomic_fetch_add(blk_arrived_ptr + pend_gblk, 1u,
+                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            has_pend = false;
+        };
+
+        while (true) {
+            uint32_t nxt_tok_idx = tok_idx + 1u;
+            bool has_next = (nxt_tok_idx < chunk_end);
+            if (!has_next) has_next = claim_chunk(nxt_tok_idx, chunk_end);
+
+            int nxt_pool_row = 0;
+            uint32_t nxt_gblk = 0u, nxt_pack_idx = 0u, nxt_packed = 0u;
+            const uint8_t* nxt_peer = nullptr;
+            if (has_next) {
+                has_next = resolve_tok(nxt_tok_idx, nxt_pool_row, nxt_gblk, nxt_peer, nxt_pack_idx);
+            }
+
+            const uint32_t src_tok = (packed >> kMetaTokShift) & kMetaTokMask;
+            store_pend();
+            __builtin_amdgcn_sched_barrier(0);
+            const uint64_t row_base = reinterpret_cast<uint64_t>(peer + u_off.off_in_i8)
+                                    + int64_t(src_tok) * 1536;
+            const uint64_t a0 = row_base + uint64_t(lane_id) * 16ull;
+            const uint64_t a1 = row_base + 1024ull + uint64_t(lane_id) * 8ull;
+            intx4 next_buf0;
+            dword2_t next_buf1;
+            asm volatile("global_load_dwordx4 %0, %1, off glc slc\n"
+                         : "=&v"(next_buf0) : "v"(a0) : "memory");
+            asm volatile("global_load_dwordx2 %0, %1, off glc slc\n"
+                         : "=&v"(next_buf1) : "v"(a1) : "memory");
+            uint64_t next_sfrsum = 0ull;
+            if (lane_id == 0) {
+                const uint64_t sf_a = reinterpret_cast<uint64_t>(peer + u_off.off_in_sfrsum)
+                                    + uint64_t(src_tok) * 8ull;
+                asm volatile("global_load_dwordx2 %0, %1, off glc slc\n"
+                             : "=&v"(next_sfrsum) : "v"(sf_a) : "memory");
+            }
+            if (has_next) {
+                const uint64_t np_addr = reinterpret_cast<uint64_t>(nxt_peer + u_off.off_send_packed)
+                                       + uint64_t(nxt_pack_idx) * 4ull;
+                asm volatile("global_load_dword %0, %1, off glc slc\n"
+                             : "=&v"(nxt_packed) : "v"(np_addr) : "memory");
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0)\n"
+                         : "+v"(next_buf0), "+v"(next_buf1),
+                           "+v"(next_sfrsum), "+v"(nxt_packed) :: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            release_pend();
+
+            const uint64_t dst_row = reinterpret_cast<uint64_t>(l1_a_i8_ptr + int64_t(pool_row) * 1536);
+            pend_dst_base = dst_row + uint64_t(lane_id) * 16ull;
+            pend_dst_base1 = dst_row + 1024ull + uint64_t(lane_id) * 8ull;
+            pend_buf0 = next_buf0;
+            pend_buf1 = next_buf1;
             pend_sfrsum = next_sfrsum;
             pend_meta = packed;
             pend_pool_row = pool_row;
@@ -979,10 +1220,13 @@ __launch_bounds__(256, 4)
 __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
 {
     constexpr bool kGeneric = (kH == 0);
+    // Restrict both two-row paths to HY4-flash grouped prefill.
+    constexpr bool kHy4Pair = kH == 1536 && kIH == 1536 && kTopk == 16 &&
+                               L1_SCHED == 1 && !ENABLE_BM96 && kFastMath;
     static_assert(
         (kH == 0 && kIH == 0 && kTopk == 0) ||
-        (kH > 0 && kIH > 0 && (kTopk == 3 || kTopk == 6 || kTopk == 8)),
-        "Instantiate either specialized (kH,kIH,kTopk in {3,6,8}) or generic <0,0,0>");
+        (kH > 0 && kIH > 0 && (kTopk == 3 || kTopk == 6 || kTopk == 8 || kTopk == 16)),
+        "Instantiate either specialized (kH,kIH,kTopk in {3,6,8,16}) or generic <0,0,0>");
 
     __shared__ __align__(256) char smem_a[16384];
     const int tid = int(threadIdx.x);
@@ -1156,9 +1400,11 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
             const uint32_t p0 = ck * kSpChunk;
             const uint32_t p1 = min(tot_pairs, p0 + kSpChunk);
             for (uint32_t p = p0 + uint32_t(tid); p < p1; p += 256u) {
-                const uint32_t tok = (kTopk == 8) ? (p >> 3)
+                const uint32_t tok = (kTopk == 16) ? (p >> 4)
+                                   : (kTopk == 8) ? (p >> 3)
                                    : (!kGeneric ? (p / uint32_t(kTopk)) : div_topk.div(p));
-                const uint32_t k   = (kTopk == 8) ? (p & 7u) : (p - tok * uint32_t(topk));
+                const uint32_t k   = (kTopk == 16) ? (p & 15u)
+                                   : (kTopk == 8) ? (p & 7u) : (p - tok * uint32_t(topk));
                 const int64_t e64  = in_topk_idx[p];
                 if (e64 >= 0 && e64 < active_etot) {
                     const uint32_t pos = atomicAdd(&loc->send_cur[int(e64)], 1u);
@@ -1288,7 +1534,7 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
             }
             if (tid == epr) s_blk_pref[epr] = int32_t(tot_blks);
             __syncthreads();
-            run_pull_dyn_1rtt<kH>(s_peers_u, smem_rcnt, smem_roff, s_cnt, s_blk_pref,
+            run_pull_dyn_1rtt<kH, kHy4Pair>(s_peers_u, smem_rcnt, smem_roff, s_cnt, s_blk_pref,
                                   loc, P.u_off, num_ranks, epr, recv_total_u, lane_id, H);
         }
         __syncthreads();
@@ -1359,6 +1605,10 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
                 while (ld_u32_glc(blk_arrived + pb) < uint32_t(valid_m)) __builtin_amdgcn_s_sleep(4);
             }
             __syncthreads();
+            if constexpr (kH == 1536) {
+                // Pull can publish this block after the phase-entry cache invalidation.
+                asm volatile("buffer_wbinvl1_vol\n" ::: "memory");
+            }
 
             const int8_t*   a_p   = l1_a_i8 + row0 * uint64_t(H);
             const uint64_t* as_p  = l1_a_sfrsum + row0;
@@ -1394,7 +1644,7 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
             __syncthreads();
             const uint32_t do_q = __builtin_hcu_readfirstlane(sm_ctl[1]);
             if (do_q) {
-                fast_fullrow_bf16_to_i8_sfrsum<kIH>(
+                fast_fullrow_bf16_to_i8_sfrsum<kIH, kHy4Pair>(
                     bf16_buf + row0 * uint64_t(IH), q_buf + row0 * uint64_t(IH), qs_sfrsum + row0,
                     0, valid_m, warp_id, lane_id, IH);
                 asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)\n" ::: "memory");
@@ -1550,7 +1800,6 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
         if (tid < num_ranks) s_peers_c[tid] = reinterpret_cast<uint64_t>(peers_c[tid]) + comb_sc_off;
         __syncthreads();
 
-        const int half_id = tid >> 5, lane32 = tid & 31;
         uint32_t sc_done_here = 0u;
         while (true) {
             if (tid == 0) {
@@ -1569,21 +1818,67 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
             const uint32_t m_blk = __builtin_hcu_readfirstlane(pb - ep0);
             const int32_t valid_m = __builtin_hcu_readfirstlane(min(128, int32_t(ec_u) - int32_t(m_blk) * 128));
             const int32_t row0 = int32_t(er_u + m_blk * 128u);
-            for (int r = half_id; r < valid_m; r += 8) {
-                const int prow = row0 + r;
-                const uint32_t meta = l1_meta_ptr[prow];
-                const int dst_r   = int(meta >> kMetaRankShift);
-                const int dst_tok = int((meta >> kMetaTokShift) & kMetaTokMask);
-                const int dst_k   = int(meta & kMetaKMask);
-                for (int blk = lane32; blk < n_blk_l2; blk += 32) {
-                    float sc = gld_f32(l_comb_sc_ptr + int64_t(prow) * n_blk_l2 + blk);
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(sc) :: "memory");
-                    __builtin_amdgcn_sched_barrier(0);
-                    const uint64_t addr = s_peers_c[dst_r] +
-                        uint64_t((int64_t(dst_tok) * topk + dst_k) * n_blk_l2 + blk) * 4ull;
-                    asm volatile("global_store_dword %0, %1, off glc slc\n"
-                                 :: "v"(addr), "v"(sc) : "memory");
+            if constexpr (kH == 1536) {
+                // HY4-flash-channel: n_blk_l2 = 6 (24 B/row, 8-byte aligned).
+                // One thread per row: 3 x dwordx2 loads issued together, single wait,
+                // then 3 x dwordx2 stores to the peer row (no per-block serialization).
+                if (tid < valid_m) {
+                    const int prow = row0 + tid;
+                    const uint32_t meta = l1_meta_ptr[prow];
+                    const int dst_r   = int(meta >> kMetaRankShift);
+                    const int dst_tok = int((meta >> kMetaTokShift) & kMetaTokMask);
+                    const int dst_k   = int(meta & kMetaKMask);
+                    const uint64_t src = reinterpret_cast<uint64_t>(l_comb_sc_ptr + int64_t(prow) * 6);
+                    if constexpr (kHy4Pair) {
+                        // A 24-byte row alternates alignment. Rotate the two loads and stores independently.
+                        const uint64_t dst = s_peers_c[dst_r] +
+                            uint64_t((int64_t(dst_tok) * kTopk + dst_k) * 6) * 4ull;
+                        const bool src_odd = (src & 8) != 0;
+                        const bool dst_odd = (dst & 8) != 0;
+                        intx4 wide;
+                        dword2_t narrow;
+                        asm volatile("global_load_dwordx4 %0, %1, off" : "=&v"(wide) : "v"(src + (src_odd ? 8 : 0)) : "memory");
+                        asm volatile("global_load_dwordx2 %0, %1, off" : "=&v"(narrow) : "v"(src + (src_odd ? 0 : 16)) : "memory");
+                        asm volatile("s_waitcnt vmcnt(0)" : "+v"(wide), "+v"(narrow) :: "memory");
+                        const dword2_t first = src_odd ? narrow : wide.xy;
+                        const dword2_t mid = src_odd ? wide.xy : wide.zw;
+                        const dword2_t last = src_odd ? wide.zw : narrow;
+                        const intx4 out = dst_odd ? intx4{mid[0],mid[1],last[0],last[1]} : intx4{first[0],first[1],mid[0],mid[1]};
+                        asm volatile("global_store_dwordx4 %0, %1, off glc slc" :: "v"(dst + (dst_odd ? 8 : 0)), "v"(out) : "memory");
+                        asm volatile("global_store_dwordx2 %0, %1, off glc slc" :: "v"(dst + (dst_odd ? 0 : 16)), "v"(dst_odd ? first : last) : "memory");
+                    } else {
+                        dword2_t v0, v1, v2;
+                        asm volatile("global_load_dwordx2 %0, %1, off\n" : "=&v"(v0) : "v"(src) : "memory");
+                        asm volatile("global_load_dwordx2 %0, %1, off\n" : "=&v"(v1) : "v"(src + 8ull) : "memory");
+                        asm volatile("global_load_dwordx2 %0, %1, off\n" : "=&v"(v2) : "v"(src + 16ull) : "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                        asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(v0), "+v"(v1), "+v"(v2) :: "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                        const uint64_t dst = s_peers_c[dst_r] +
+                            uint64_t((int64_t(dst_tok) * kTopk + dst_k) * 6) * 4ull;
+                        asm volatile("global_store_dwordx2 %0, %1, off glc slc\n" :: "v"(dst),         "v"(v0) : "memory");
+                        asm volatile("global_store_dwordx2 %0, %1, off glc slc\n" :: "v"(dst + 8ull),  "v"(v1) : "memory");
+                        asm volatile("global_store_dwordx2 %0, %1, off glc slc\n" :: "v"(dst + 16ull), "v"(v2) : "memory");
+                    }
+                }
+            } else {
+                const int half_id = tid >> 5, lane32 = tid & 31;
+                for (int r = half_id; r < valid_m; r += 8) {
+                    const int prow = row0 + r;
+                    const uint32_t meta = l1_meta_ptr[prow];
+                    const int dst_r   = int(meta >> kMetaRankShift);
+                    const int dst_tok = int((meta >> kMetaTokShift) & kMetaTokMask);
+                    const int dst_k   = int(meta & kMetaKMask);
+                    for (int blk = lane32; blk < n_blk_l2; blk += 32) {
+                        float sc = gld_f32(l_comb_sc_ptr + int64_t(prow) * n_blk_l2 + blk);
+                        __builtin_amdgcn_sched_barrier(0);
+                        asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(sc) :: "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                        const uint64_t addr = s_peers_c[dst_r] +
+                            uint64_t((int64_t(dst_tok) * topk + dst_k) * n_blk_l2 + blk) * 4ull;
+                        asm volatile("global_store_dword %0, %1, off glc slc\n"
+                                     :: "v"(addr), "v"(sc) : "memory");
+                    }
                 }
             }
             ++sc_done_here;
@@ -1765,6 +2060,67 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
                             acc[2 * j + 1] = pk_fma_f32(f32x2_t{cvt_i8_b2(v), cvt_i8_b3(v)}, sv, acc[2 * j + 1]);
                         }
                     }
+                } else if constexpr (kTopk == 16) {
+                    // HY4-flash-channel: 16 experts, 4 groups of 4, double-buffered
+                    // (12 loads in flight per group, no runtime bounds or loop).
+                    constexpr int kNBlkL2 = kH / 256;
+                    float scA[4], scB[4], wA[4], wB[4];
+                    intx4 qA[4], qB[4];
+                    const int64_t tok_k_base = int64_t(tok) * 16;
+                    auto load4 = [&](int k0, float (&sc)[4], float (&ww)[4], intx4 (&qq)[4]) {
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const int64_t tk_i = tok_k_base + (k0 + i);
+                            sc[i] = gld_f32(my_comb_sc + tk_i * kNBlkL2 + blk);
+                            ww[i] = gld_f32(topk_w + tk_i);
+                            qq[i] = gld_i32x4(my_comb_i8 + tk_i * kH + col);
+                        }
+                    };
+                    auto acc4 = [&](const float (&sc)[4], const float (&ww)[4], const intx4 (&qq)[4]) {
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float s = sc[i] * ww[i];
+                            const f32x2_t sv = {s, s};
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                const int32_t v = qq[i][j];
+                                acc[2 * j + 0] = pk_fma_f32(f32x2_t{cvt_i8_b0(v), cvt_i8_b1(v)}, sv, acc[2 * j + 0]);
+                                acc[2 * j + 1] = pk_fma_f32(f32x2_t{cvt_i8_b2(v), cvt_i8_b3(v)}, sv, acc[2 * j + 1]);
+                            }
+                        }
+                    };
+                    auto wait12 = [&](float (&sc)[4], float (&ww)[4], intx4 (&qq)[4]) {
+                        asm volatile("s_waitcnt vmcnt(12)\n"
+                                     : "+v"(sc[0]), "+v"(sc[1]), "+v"(sc[2]), "+v"(sc[3]),
+                                       "+v"(ww[0]), "+v"(ww[1]), "+v"(ww[2]), "+v"(ww[3]),
+                                       "+v"(qq[0]), "+v"(qq[1]), "+v"(qq[2]), "+v"(qq[3]) :: "memory");
+                    };
+                    auto wait0 = [&](float (&sc)[4], float (&ww)[4], intx4 (&qq)[4]) {
+                        asm volatile("s_waitcnt vmcnt(0)\n"
+                                     : "+v"(sc[0]), "+v"(sc[1]), "+v"(sc[2]), "+v"(sc[3]),
+                                       "+v"(ww[0]), "+v"(ww[1]), "+v"(ww[2]), "+v"(ww[3]),
+                                       "+v"(qq[0]), "+v"(qq[1]), "+v"(qq[2]), "+v"(qq[3]) :: "memory");
+                    };
+                    load4(0, scA, wA, qA);
+                    __builtin_amdgcn_sched_barrier(0);
+                    load4(4, scB, wB, qB);
+                    __builtin_amdgcn_sched_barrier(0);
+                    wait12(scA, wA, qA);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc4(scA, wA, qA);
+                    load4(8, scA, wA, qA);
+                    __builtin_amdgcn_sched_barrier(0);
+                    wait12(scB, wB, qB);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc4(scB, wB, qB);
+                    load4(12, scB, wB, qB);
+                    __builtin_amdgcn_sched_barrier(0);
+                    wait12(scA, wA, qA);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc4(scA, wA, qA);
+                    wait0(scB, wB, qB);
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc4(scB, wB, qB);
                 } else {
                     // Generic branchless 4+4 pipelined TopK-Sum supporting any topk in [1, 32] (0 spill, 0 PHI hazard).
                     // Out-of-range lanes clamp to (topk - 1) (already L1-hot) so all loads are unconditional
