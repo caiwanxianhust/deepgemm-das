@@ -924,13 +924,7 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             mega_nvcc.append(f'-D{flag}=1')
             print(f'[setup] MegaMoE diagnostic flag {flag}=1')
 
-    # Each quantized path has its own translation unit. WFP4A8 follows the
-    # W4A8 build default unless overridden, and requires a gfx938 target.
-    mega_sources = [
-        os.path.join('csrc', 'megamoe', 'mega_moe.cu'),
-        os.path.join('csrc', 'megamoe', 'core', 'mega_moe_registry.cpp'),
-    ]
-    source_archs = {}
+    # W4A8 MLS and WFP4A8 default to the W4A8 switch when targeting gfx938.
     build_w4a8 = os.environ.get('DG_MEGA_BUILD_W4A8', '1') != '0'
     build_w4a8_mls = 'gfx938' in target_archs and (
         os.environ.get('DG_MEGA_BUILD_W4A8_MLS', '1' if build_w4a8 else '0') != '0'
@@ -974,9 +968,11 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             if mode == 'wfp4a8':
                 decode_src = os.path.join('csrc', 'megamoe', 'mega_moe_wfp4a8_decode.cu')
                 inst_src = os.path.join('csrc', 'megamoe', 'inst', 'inst_wfp4a8_decode.cu')
-                mega_sources.extend([decode_src, inst_src])
+                inst_prefill_src = os.path.join('csrc', 'megamoe', 'inst', 'inst_wfp4a8_prefill.cu')
+                mega_sources.extend([decode_src, inst_src, inst_prefill_src])
                 source_archs[decode_src] = ['gfx938']
                 source_archs[inst_src] = ['gfx938']
+                source_archs[inst_prefill_src] = ['gfx938']
         print(f'[setup] MegaMoE {mode.upper()} fused kernel ' + ('compiled in' if enabled else 'skipped'))
 
     root = os.path.dirname(os.path.abspath(__file__))

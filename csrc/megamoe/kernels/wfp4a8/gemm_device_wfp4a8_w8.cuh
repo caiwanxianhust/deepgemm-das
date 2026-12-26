@@ -44,20 +44,16 @@ __device__ __forceinline__ int local_thread() {
     }
     return static_cast<int>(tid);
 }
-
-// The register pair for lane group g consumes K8 fragments g and g+4.
-__device__ __forceinline__ int matrix_column(int column) {
-    return (column & ~63) | ((column >> 1) & 24) | ((column & 8) << 2);
-}
 }
 
 // The nine logical scales per row are tightly packed within each original
 // M64 block. Its physical allocation reserves 18 floats per row.
-template <int Rows, bool Prefill>
+template <int Rows, bool Prefill, bool Fp8Return = false, int H = 5120, int IH = 2304>
 __device__ __forceinline__ void wfp4a8_w8_l2_prepare_scales(
-    const float* input_scale, float* ratios, int valid_m) {
-    constexpr int Groups = 9;
-    constexpr int M64ScaleStride = 64 * 18;
+    const float* input_scale, float* ratios, int valid_m, const float* peak=nullptr,
+    const uint64_t* desc=nullptr, const float* route=nullptr) {
+    constexpr int Groups = IH / 256;
+    constexpr int M64ScaleStride = 64 * 2 * Groups;
     const int tid = w8::local_thread<Prefill>();
     if (tid < Rows) {
         if (tid < valid_m) {
@@ -67,10 +63,26 @@ __device__ __forceinline__ void wfp4a8_w8_l2_prepare_scales(
             #pragma unroll
             for (int group = 0; group < Groups; ++group)
                 scales[group] = source[group];
-            asm volatile("" : "+v"(scales[0]), "+v"(scales[1]), "+v"(scales[2]),
+            if constexpr (Groups == 9) asm volatile("" : "+v"(scales[0]), "+v"(scales[1]), "+v"(scales[2]),
                                "+v"(scales[3]), "+v"(scales[4]), "+v"(scales[5]),
                                "+v"(scales[6]), "+v"(scales[7]), "+v"(scales[8]) :: "memory");
-            ratios[tid] = scales[Groups - 1] * kWfp4a8Bf8Restore;
+            float restore = scales[Groups-1] * kWfp4a8Bf8Restore;
+            if constexpr (Fp8Return) {
+                // Bound the absolute output from all nine G256 contributions.
+                // All N tiles see the same scales. N0 alone publishes the
+                // inverse normalization times the routing weight.
+                const float sum8 = ((scales[0]+scales[1])+(scales[2]+scales[3]))
+                    + ((scales[4]+scales[5])+(scales[6]+scales[7]));
+                const float sum = Groups == 9 ? sum8 + scales[8] : sum8;
+                const float scale = fmaxf(1.e-30f, sum * *peak);
+                restore *= __frcp_rn(scale);
+                if (desc) {
+                    const float mult = route[tid] * scale;
+                    using WireScale = float __attribute__((address_space(1)));
+                    *reinterpret_cast<WireScale*>(desc[tid]+H) = mult;
+                }
+            }
+            ratios[tid] = restore;
             #pragma unroll
             for (int group = 1; group < Groups; ++group)
                 ratios[group * Rows + tid] = scales[group - 1] * __frcp_rn(scales[group]);
@@ -206,39 +218,69 @@ __device__ __forceinline__ void load_a(const Addresses& p, int stage) {
     }
 }
 
-template <int FullN, bool Adjacent=false>
+template <int FullN, bool Adjacent=false, bool AutoLane=false>
 __device__ __forceinline__ void load_b(const Addresses& p, int stage, Packed* packed) {
     const uint32_t gate_offset = static_cast<uint32_t>(stage * (32 * FullN) + (p.wave << (Adjacent ? 11 : 10)));
     const uint32_t up_offset = gate_offset + 32 * (Adjacent ? 32 : kHalfN);
-    asm volatile("buffer_load_dwordx4 %0, %2, %3, %4 offen\n\t"
-                 "buffer_load_dwordx4 %1, %2, %3, %5 offen"
-                 : "=&v"(packed[0].dword4), "=&v"(packed[1].dword4)
-                 : "v"(p.b_global), "s"(p.b_resource), "s"(gate_offset), "s"(up_offset)
-                 : "memory");
+    if constexpr (AutoLane) {
+        asm volatile("buffer_load_dwordx4 %0, off, %2, %3\n\t"
+                     "buffer_load_dwordx4 %1, off, %2, %4"
+                     : "=&v"(packed[0].dword4), "=&v"(packed[1].dword4)
+                     : "s"(p.b_resource), "s"(gate_offset), "s"(up_offset)
+                     : "memory");
+    } else {
+        asm volatile("buffer_load_dwordx4 %0, %2, %3, %4 offen\n\t"
+                     "buffer_load_dwordx4 %1, %2, %3, %5 offen"
+                     : "=&v"(packed[0].dword4), "=&v"(packed[1].dword4)
+                     : "v"(p.b_global), "s"(p.b_resource), "s"(gate_offset), "s"(up_offset)
+                     : "memory");
+    }
 }
 
-template <int FullN, bool Adjacent=false>
+template <int FullN, bool Adjacent=false, bool AutoLane=false>
 __device__ __forceinline__ void refill_b(
     const Addresses& p, int stage, Packed* packed, BReg (&decoded)[2][2][2]) {
     const uint32_t gate_offset = static_cast<uint32_t>(stage * (32 * FullN) + (p.wave << (Adjacent ? 11 : 10)));
     const uint32_t up_offset = gate_offset + 32 * (Adjacent ? 32 : kHalfN);
     // Keep freshly decoded fragments live independently of the packed slots.
-    asm volatile("buffer_load_dwordx4 %0, %2, %3, %4 offen\n\t"
-                 "buffer_load_dwordx4 %1, %2, %3, %5 offen"
-                 : "+&v"(packed[0].dword4), "+&v"(packed[1].dword4)
-                 : "v"(p.b_global), "s"(p.b_resource), "s"(gate_offset), "s"(up_offset),
-                   "v"(decoded[0][0][0].dword2), "v"(decoded[0][0][1].dword2),
-                   "v"(decoded[0][1][0].dword2), "v"(decoded[0][1][1].dword2),
-                   "v"(decoded[1][0][0].dword2), "v"(decoded[1][0][1].dword2),
-                   "v"(decoded[1][1][0].dword2), "v"(decoded[1][1][1].dword2)
-                 : "memory");
+    if constexpr (AutoLane) {
+        asm volatile("buffer_load_dwordx4 %0, off, %2, %3\n\t"
+                     "buffer_load_dwordx4 %1, off, %2, %4"
+                     : "+&v"(packed[0].dword4), "+&v"(packed[1].dword4)
+                     : "s"(p.b_resource), "s"(gate_offset), "s"(up_offset),
+                       "v"(decoded[0][0][0].dword2), "v"(decoded[0][0][1].dword2),
+                       "v"(decoded[0][1][0].dword2), "v"(decoded[0][1][1].dword2),
+                       "v"(decoded[1][0][0].dword2), "v"(decoded[1][0][1].dword2),
+                       "v"(decoded[1][1][0].dword2), "v"(decoded[1][1][1].dword2)
+                     : "memory");
+    } else {
+        asm volatile("buffer_load_dwordx4 %0, %2, %3, %4 offen\n\t"
+                     "buffer_load_dwordx4 %1, %2, %3, %5 offen"
+                     : "+&v"(packed[0].dword4), "+&v"(packed[1].dword4)
+                     : "v"(p.b_global), "s"(p.b_resource), "s"(gate_offset), "s"(up_offset),
+                       "v"(decoded[0][0][0].dword2), "v"(decoded[0][0][1].dword2),
+                       "v"(decoded[0][1][0].dword2), "v"(decoded[0][1][1].dword2),
+                       "v"(decoded[1][0][0].dword2), "v"(decoded[1][0][1].dword2),
+                       "v"(decoded[1][1][0].dword2), "v"(decoded[1][1][1].dword2)
+                     : "memory");
+    }
 }
 
-template <int Bank, int Group, int M16Tiles, int StageBytes>
+template <int Bank, int Group, int M16Tiles, int StageBytes, bool K8Tail>
 __device__ __forceinline__ void read_a(const Addresses& p, AReg* group) {
     // Unused M16 fragments have no consumers, even when their wave staged A.
     constexpr uint32_t base = Bank * StageBytes + 2 * Group * 1024;
-    if constexpr (2 * Group + 1 < M16Tiles) {
+    if constexpr (K8Tail) {
+        if constexpr (2 * Group < M16Tiles) {
+            // Each K8 pair is separated by 32 bytes in the staged row.
+            const uint32_t addr = p.a_lds_read + base;
+            asm volatile("ds_read2_b64 %0, %1 offset0:0 offset1:4"
+                         : "=&v"(group[0].dword4) : "v"(addr) : "memory");
+            if constexpr (2 * Group + 1 < M16Tiles)
+                asm volatile("ds_read2_b64 %0, %1 offset0:128 offset1:132"
+                             : "=&v"(group[1].dword4) : "v"(addr) : "memory");
+        }
+    } else if constexpr (2 * Group + 1 < M16Tiles) {
         asm volatile("ds_read_b128 %0, %2 offset:%3\n\t"
                      "ds_read_b128 %1, %2 offset:%4"
                      : "=&v"(group[0].dword4), "=&v"(group[1].dword4)
@@ -343,9 +385,9 @@ __device__ __forceinline__ void rotate_ten_head(
         rotate_ten_head<Bank, Transposed, I + 1>(slots, b, c);
 }
 
-template <int Bank, bool Transposed, int I = 0>
-__device__ __forceinline__ void rotate_mac(
-    AReg (&slots)[4], const BReg (&b)[2][2][2], wfp4a8_acc_t (&c)[2][16]) {
+template <int Bank, bool Transposed, int I = 0, class Load>
+__device__ __forceinline__ void rotate_mac(Load load,
+    AReg (&slots)[4], const BReg (&b)[2][2][2], wfp4a8_acc_t (&c)[2][16], int rows) {
     // Three fragments start in flight. Retire two at a time, leaving
     // one LDS read outstanding until the final pair. The fourth slot
     // allows the new read to issue between halves of an MMAC group.
@@ -359,6 +401,13 @@ __device__ __forceinline__ void rotate_mac(
                      : "i"(kYounger) : "memory");
         __builtin_amdgcn_sched_barrier(0);
     }
+    // I == 6 retires the last LDS reads before either early exit.
+    // No wave can bypass a barrier, and valid output rows keep the
+    // same order of MMACs and groupwise rescaling as the full M128.
+    if constexpr (I == 7) {
+        if (rows <= 16 * I)
+            return;
+    }
     rotate_half<I, 0, Transposed>(a, b, c);
     if constexpr (I + kAhead < 8) {
         __builtin_amdgcn_sched_barrier(0);
@@ -366,8 +415,54 @@ __device__ __forceinline__ void rotate_mac(
         __builtin_amdgcn_sched_barrier(0);
     }
     rotate_half<I, 1, Transposed>(a, b, c);
+    if constexpr (I == 0) {
+        __builtin_amdgcn_sched_barrier(0);
+        load();
+        __builtin_amdgcn_sched_barrier(0);
+    }
     if constexpr (I < 7)
-        rotate_mac<Bank, Transposed, I + 1>(slots, b, c);
+        rotate_mac<Bank, Transposed, I + 1>(load, slots, b, c, rows);
+}
+
+template <int I, int Slots>
+__device__ __forceinline__ void read_transition_ratio(
+    uint32_t addr, wfp4a8_acc_t (&rs)[Slots]) {
+    asm volatile("ds_read_b128 %0, %1 offset:%c2"
+                 : "=&v"(rs[I % Slots]) : "v"(addr), "n"(64*I) : "memory");
+}
+
+template <int M, int N, int Slots>
+__device__ __forceinline__ void rescale_transition(
+    const wfp4a8_acc_t (&rs)[Slots], wfp4a8_acc_t (&c)[2][16]) {
+    const auto& r = rs[M % Slots];
+    const auto lo_r = make_float2(r[0], r[1]);
+    const auto hi_r = make_float2(r[2], r[3]);
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        auto& acc = c[N][2*M+j];
+        const auto lo = wfp4a8_pk_mul_f32(make_float2(acc[0], acc[1]), lo_r);
+        const auto hi = wfp4a8_pk_mul_f32(make_float2(acc[2], acc[3]), hi_r);
+        acc = {lo.x, lo.y, hi.x, hi.y};
+    }
+}
+
+// Each 4-MMAC half operates on fragment I. Its VALU work targets a
+// different M16 across the same G256 boundary.
+template <int Bank, int I, int M, int Slots>
+__device__ __forceinline__ void transition_fragment(
+    AReg (&slots)[4], const BReg (&b)[2][2][2],
+    wfp4a8_acc_t (&c)[2][16], const wfp4a8_acc_t (&rs)[Slots]) {
+    static_assert(M < 0 || (Bank == 1 ? I-M >= 2 : I < M));
+    rotate_half<I, 0, true>(slots[I % 4], b, c);
+    __builtin_amdgcn_sched_barrier(0);
+    if constexpr (M >= 0)
+        rescale_transition<M, 0>(rs, c);
+    __builtin_amdgcn_sched_barrier(0);
+    rotate_half<I, 1, true>(slots[I % 4], b, c);
+    __builtin_amdgcn_sched_barrier(0);
+    if constexpr (M >= 0)
+        rescale_transition<M, 1>(rs, c);
+    __builtin_amdgcn_sched_barrier(0);
 }
 
 #endif
@@ -2837,7 +2932,7 @@ __device__ __forceinline__ void gemm_nine_activated(
 }
 #endif
 
-template <int K, int FullN, int M16Tiles, bool Groupwise, uint32_t kCapacityBucket>
+template <int K, int FullN, int M16Tiles, bool Groupwise, uint32_t kCapacityBucket, bool Fp8Return>
 __device__ __forceinline__ void gemm(
     const int8_t* input, const int8_t* weight, char* lds, int valid_m,
     const float* ratios, wfp4a8_acc_t (&c)[2][2 * M16Tiles]) {
@@ -2850,7 +2945,8 @@ __device__ __forceinline__ void gemm(
     const uint32_t row = lane & 15u;
     const uint32_t k_group = lane >> 4;
     const uint32_t a_row = tid >> 2;
-    const uint32_t a_col = ((tid & 3u) ^ ((a_row >> 1) & 3u)) << 4;
+    constexpr bool kK8Tail = Fp8Return && !Groupwise && M16Tiles <= 5 && kMatrixLayout<kCapacityBucket, false>;
+    const uint32_t a_col = ((tid & 3u) ^ ((a_row >> 1) & (kK8Tail ? 1u : 3u))) << 4;
     const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6));
     const uint32_t lds_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds));
     const uint32_t staged_ninth_row = a_row + kM < valid_m ? a_row + kM : valid_m - 1;
@@ -2862,7 +2958,7 @@ __device__ __forceinline__ void gemm(
         staged_ninth_row * K + a_col,
         (k_group << 8) + (row << 4),
         lds_base + (static_cast<uint32_t>(wave) << 10),
-        lds_base + (row << 6) + ((k_group ^ ((row >> 1) & 3u)) << 4),
+        lds_base + (row << 6) + (kK8Tail ? ((k_group << 3) ^ ((row & 2u) << 3)) : ((k_group ^ ((row >> 1) & 3u)) << 4)),
         wave,
     };
 #if defined(__gfx938__)
@@ -4120,13 +4216,19 @@ __device__ __forceinline__ void gemm(
                      "v_lshlrev_b32 %0, 4, %0"
                      : "=&v"(p.b_global) :: "memory");
     }
+    if constexpr (kMatrix && Fp8Return) {
+        // The packed BF8 step is 16 bytes per lane, identical to the
+        // explicit vaddr. Only M128 enables descriptor ADD_TID.
+        p.b_resource[1] = (p.b_resource[1] & 0xffffu) | 0x00100000u;
+        p.b_resource[3] = 0x00800000u;
+    }
     load_a_group.template operator()<0>(0);
     #pragma unroll
     for (int slot = 0; slot < kBatch; ++slot)
-        load_b<FullN, (kMatrix || (kMatrix9 && M16Tiles == 9)) && Groupwise>(p, slot, buffers[slot]);
+        load_b<FullN, (Fp8Return || kMatrix || (kMatrix9 && M16Tiles == 9)) && Groupwise, kMatrix && Fp8Return>(p, slot, buffers[slot]);
     asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier" :: "i"(2 * kBatch) : "memory");
 
-    auto step = [&]<int Bank>(int stage) {
+    auto step = [&]<int Bank, bool Transition = false>(int stage) {
         constexpr int Slot = Bank % kBatch;
         auto& packed = buffers[Slot];
         if constexpr (kMatrix || kMatrix9)
@@ -4136,6 +4238,19 @@ __device__ __forceinline__ void gemm(
         AReg nine_slots[2];
         AReg slots[4];
 #if defined(__gfx938__)
+        wfp4a8_acc_t rs[3];
+        uint32_t ratio_addr = 0;
+        if constexpr (Transition) {
+            const int first = 4 * ((p.b_global >> 8) & 3u);
+            const int group = stage / 4 + Bank;
+            ratio_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(
+                ratios + group * kRatioRows + first));
+        }
+        if constexpr (Transition && Bank == 0) {
+            read_transition_ratio<0>(ratio_addr, rs);
+            read_transition_ratio<1>(ratio_addr, rs);
+            read_transition_ratio<2>(ratio_addr, rs);
+        }
         if constexpr (kMatrix9) {
             wide_fragment<0, Bank * M16Tiles + 0>(nine_slots[0]);
         } else
@@ -4149,8 +4264,8 @@ __device__ __forceinline__ void gemm(
             read_a_one<Bank, 0, kStageBytes>(p, single[0]);
             read_a_one<Bank, 1, kStageBytes>(p, single[1]);
         } else {
-            read_a<Bank, 0, M16Tiles, kStageBytes>(p, a[0]);
-            read_a<Bank, 1, M16Tiles, kStageBytes>(p, a[1]);
+            read_a<Bank, 0, M16Tiles, kStageBytes, kK8Tail>(p, a[0]);
+            read_a<Bank, 1, M16Tiles, kStageBytes, kK8Tail>(p, a[1]);
         }
         if constexpr (Slot == 0) {
             asm volatile("s_waitcnt vmcnt(0)"
@@ -4160,7 +4275,9 @@ __device__ __forceinline__ void gemm(
         }
         __builtin_amdgcn_sched_barrier(0);
 
-        if constexpr (Groupwise && (kMatrix || kMatrix9) && Bank % 4 == 0) {
+        if constexpr (Fp8Return && Groupwise && kMatrix) {
+            // M128 performs the same packed multiplies inside its MMAC ring.
+        } else if constexpr (Groupwise && (kMatrix || kMatrix9) && Bank % 4 == 0) {
             if (stage > 0 && stage % 4 == 0) {
                 // With lit=1,lts=1, lane n+16*q holds C[4*q+j,n] at j.
                 // All four ratios are consecutive in the original LDS table.
@@ -4260,18 +4377,23 @@ __device__ __forceinline__ void gemm(
                          : "memory");
         }
 
-        if (stage + kBatch < K / 64) {
-            if constexpr (Slot == 0)
-                load_a_group.template operator()<Bank ^ kBatch>(stage + kBatch);
-            if constexpr (M16Tiles == 10) {
-                __builtin_amdgcn_sched_barrier(0);
-                const uint32_t byte = uint32_t((stage + 1) * (32 * FullN) + (p.wave << 10));
-                asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
-                             : "=&v"(packed[0].dword4)
-                             : "v"(p.b_global), "s"(p.b_resource), "s"(byte) : "memory");
-            } else
-                refill_b<FullN, (kMatrix || (kMatrix9 && M16Tiles == 9)) && Groupwise>(p, stage + kBatch, packed, b);
-        }
+        auto next = [&]() {
+            if (stage + kBatch < K / 64) {
+                if constexpr (Slot == 0)
+                    load_a_group.template operator()<Bank ^ kBatch>(stage + kBatch);
+                if constexpr (M16Tiles == 10) {
+                    __builtin_amdgcn_sched_barrier(0);
+                    const uint32_t byte = uint32_t((stage + 1) * (32 * FullN) + (p.wave << 10));
+                    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen"
+                                 : "=&v"(packed[0].dword4)
+                                 : "v"(p.b_global), "s"(p.b_resource), "s"(byte) : "memory");
+                } else
+                    refill_b<FullN, (Fp8Return || kMatrix || (kMatrix9 && M16Tiles == 9)) && Groupwise, kMatrix && Fp8Return>(p, stage + kBatch, packed, b);
+            }
+        };
+        // M128 gate/up issues the refill after the first MMAC group in rotate_mac.
+        constexpr bool mid = kMatrix && Fp8Return && !Groupwise;
+        if constexpr (!mid) next();
         __builtin_amdgcn_sched_barrier(0);
 
 #if defined(__gfx938__)
@@ -4298,7 +4420,54 @@ __device__ __forceinline__ void gemm(
             rotate_nine<Bank, Groupwise, 2>(nine_slots, b, c);
         } else
         if constexpr (kMatrix) {
-            rotate_mac<Bank, Groupwise>(slots, b, c);
+            if constexpr (Transition) {
+                asm volatile("s_waitcnt lgkmcnt(1)"
+                             : "+v"(rs[0]), "+v"(rs[1]), "+v"(rs[2]), "+v"(slots[0].dword4), "+v"(slots[1].dword4) :: "memory");
+                __builtin_amdgcn_sched_barrier(0);
+                rescale_transition<0, 0>(rs, c);
+                rescale_transition<0, 1>(rs, c);
+                __builtin_amdgcn_sched_barrier(0);
+                read_transition_ratio<3>(ratio_addr, rs);
+                transition_fragment<Bank, 0, 1>(slots, b, c, rs);
+                read_transition_ratio<4>(ratio_addr, rs);
+                wide_fragment<Bank, 3>(slots[3]);
+                __builtin_amdgcn_sched_barrier(0);
+                transition_fragment<Bank, 1, 2>(slots, b, c, rs);
+                read_transition_ratio<5>(ratio_addr, rs);
+                wide_fragment<Bank, 4>(slots[0]);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_waitcnt lgkmcnt(1)"
+                             : "+v"(slots[2].dword4), "+v"(rs[0]), "+v"(rs[1]), "+v"(slots[3].dword4), "+v"(rs[2]) :: "memory");
+                __builtin_amdgcn_sched_barrier(0);
+                transition_fragment<Bank, 2, 3>(slots, b, c, rs);
+                read_transition_ratio<6>(ratio_addr, rs);
+                wide_fragment<Bank, 5>(slots[1]);
+                __builtin_amdgcn_sched_barrier(0);
+                transition_fragment<Bank, 3, 4>(slots, b, c, rs);
+                read_transition_ratio<7>(ratio_addr, rs);
+                wide_fragment<Bank, 6>(slots[2]);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_waitcnt lgkmcnt(1)"
+                             : "+v"(slots[0].dword4), "+v"(rs[0]), "+v"(slots[1].dword4), "+v"(rs[1]) :: "memory");
+                __builtin_amdgcn_sched_barrier(0);
+                transition_fragment<Bank, 4, 5>(slots, b, c, rs);
+                wide_fragment<Bank, 7>(slots[3]);
+                __builtin_amdgcn_sched_barrier(0);
+                transition_fragment<Bank, 5, 6>(slots, b, c, rs);
+                __builtin_amdgcn_sched_barrier(0);
+                asm volatile("s_waitcnt lgkmcnt(0)"
+                             : "+v"(slots[2].dword4), "+v"(slots[3].dword4) :: "memory");
+                __builtin_amdgcn_sched_barrier(0);
+                transition_fragment<Bank, 6, 7>(slots, b, c, rs);
+                __builtin_amdgcn_sched_barrier(0);
+                if (__builtin_amdgcn_readfirstlane(valid_m) > 112)
+                    transition_fragment<Bank, 7, -1>(slots, b, c, rs);
+                __builtin_amdgcn_sched_barrier(0);
+            } else {
+                rotate_mac<Bank, Groupwise>(
+                    [&]() { if constexpr (mid) next(); }, slots, b, c,
+                    Fp8Return ? __builtin_amdgcn_readfirstlane(valid_m) : 128);
+            }
         } else
 #endif
         if constexpr (M16Tiles == 9) {
@@ -4312,10 +4481,10 @@ __device__ __forceinline__ void gemm(
                 return remain >= 2 ? 2 : remain > 0 ? remain : 0;
             };
             accumulate<0, next_reads(M16Tiles - 2), M16Tiles>(a[0], b, c);
-            read_a<Bank, 2, M16Tiles, kStageBytes>(p, a[0]);
+            read_a<Bank, 2, M16Tiles, kStageBytes, kK8Tail>(p, a[0]);
             if constexpr (M16Tiles > 2)
                 accumulate<1, next_reads(M16Tiles - 4), M16Tiles>(a[1], b, c);
-            read_a<Bank, 3, M16Tiles, kStageBytes>(p, a[1]);
+            read_a<Bank, 3, M16Tiles, kStageBytes, kK8Tail>(p, a[1]);
             if constexpr (M16Tiles > 4)
                 accumulate<2, next_reads(M16Tiles - 6), M16Tiles>(a[0], b, c);
             if constexpr (M16Tiles > 6)
@@ -4335,7 +4504,22 @@ __device__ __forceinline__ void gemm(
             step.template operator()<Base + 3>(stage + 3);
         }
     };
-    if constexpr (kBatch == 1) {
+    if constexpr (Fp8Return && Groupwise && kMatrix) {
+        static_assert(K == 2304 && kBatch == 1);
+        // Specialize the K64 steps on each side of the eight G256
+        // transitions. The final K35 has no successor to rescale.
+        step.template operator()<0>(0);
+        #pragma unroll 1
+        for (int k = 0; k < 32; k += 4) {
+            step.template operator()<1>(k+1);
+            step.template operator()<0>(k+2);
+            step.template operator()<1>(k+3);
+            step.template operator()<0, true>(k+4);
+        }
+        step.template operator()<1>(33);
+        step.template operator()<0>(34);
+        step.template operator()<1>(35);
+    } else if constexpr (kBatch == 1) {
         #pragma unroll 1
         for (int stage = 0; stage < K / 64; stage += 2) {
             step.template operator()<0>(stage);
@@ -4351,12 +4535,11 @@ __device__ __forceinline__ void gemm(
     }
 }
 
-template <int M16Tiles, bool FastActivation, uint32_t kCapacityBucket>
+template <int M16Tiles, bool FastActivation, uint32_t kCapacityBucket, int OutputStride>
 __device__ __forceinline__ void l1_quantize(
     const float* input_scale, const float* weight_scale, int valid_m,
     int8_t* output, float* output_scale, int group, char* lds,
     float activation_clamp, bool fast_math, wfp4a8_acc_t (&c)[2][2 * M16Tiles]) {
-    constexpr int OutputStride = 2304;
     constexpr int ScaleGroups = OutputStride / kHalfN;
     const int tid = local_thread<kPrefill<kCapacityBucket>>();
     const int lane = tid & 63;
@@ -4838,7 +5021,7 @@ __device__ __forceinline__ void select_rows(int valid_m, Run run) {
         run.template operator()<9>();
 }
 
-template <bool FastActivation, uint32_t kCapacityBucket>
+template <bool FastActivation, uint32_t kCapacityBucket, bool Fp8Return, int H, int IH>
 __device__ __forceinline__ void l1(
     const int8_t* input, const int8_t* weight, const float* input_scale,
     const float* weight_scale, int valid_m, int8_t* output, float* output_scale,
@@ -4861,8 +5044,8 @@ __device__ __forceinline__ void l1(
                 input_scale, weight_scale, activation_clamp, c);
         } else
 #endif
-            gemm<5120, 4608, M16Tiles, false, kCapacityBucket>(input, weight, lds, valid_m, nullptr, c);
-        l1_quantize<M16Tiles, FastActivation, kCapacityBucket>(input_scale, weight_scale, valid_m,
+            gemm<H, 2 * IH, M16Tiles, false, kCapacityBucket, Fp8Return>(input, weight, lds, valid_m, nullptr, c);
+        l1_quantize<M16Tiles, FastActivation, kCapacityBucket, IH>(input_scale, weight_scale, valid_m,
             output + group * kHalfN, output_scale, group, lds, activation_clamp, fast_math, c);
     };
     select_rows<kCapacityBucket>(valid_m, run);
@@ -4935,6 +5118,118 @@ __device__ __forceinline__ void transpose_l2_epilogue(
                 auto* dst = reinterpret_cast<hip_bfloat16*>(combine_rows[row]);
                 *reinterpret_cast<vec<uint32_t, 4>*>(dst + out_col + n * 256) = packed;
             }
+        }
+    }
+}
+
+// E4M3 return with a single FP32 restore factor per route.
+template <int Rows>
+__device__ __forceinline__ void fp8_l2_epilogue(
+    const float* weight_scale, float* ratios, const uint64_t* combine_rows,
+    int valid_m, char* lds, wfp4a8_acc_t (&c)[2][Rows]) {
+    const int tid = local_thread<true>();
+    const int lane = tid & 63, q = lane >> 4;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
+    const int col = wave * 64;
+    const int low = lane & 15;
+    using Out = vec<uint32_t, 4> __attribute__((address_space(1)));
+    if constexpr (Rows >= 16) {
+        const int pair = 4 * (low & 3) + (low >> 2);
+        // Keep each FP32 pair on vertically adjacent MMAC accumulators.
+        // The pack instruction can consume columns from separate VGPRs.
+        float2 b[2][2];
+        #pragma unroll
+        for (int n=0; n<2; ++n) {
+            #pragma unroll
+            for (int j=0; j<2; ++j) {
+                const float w = weight_scale[col + n*32 + pair*2 + j];
+                b[n][j] = make_float2(w, w);
+            }
+        }
+        const uint32_t desc = uint32_t(reinterpret_cast<uintptr_t>(combine_rows));
+        const uint32_t base = uint32_t(reinterpret_cast<uintptr_t>(lds)) + wave * 1024u;
+        const uint32_t put = base + 4u * (q * 16 + pair);
+        const uint32_t get = base + 16u * lane;
+        const int outrow = 4*((lane>>2)&3) + q;
+        const int offset = col + 16*(lane&3);
+        #pragma unroll
+        for (int mi = 0; mi < Rows/2; ++mi) {
+            const int row = 16*mi + outrow;
+            const uint32_t ptr = desc + 8u*(row < valid_m ? row : 0);
+            float2 values[2][2][2];
+            const auto r = *reinterpret_cast<const wfp4a8_acc_t*>(ratios+mi*16+4*q);
+            #pragma unroll
+            for (int h=0; h<2; ++h) {
+                #pragma unroll
+                for (int n=0; n<2; ++n) {
+                    #pragma unroll
+                    for (int j=0; j<2; ++j) {
+                        const auto& acc = c[n][2*mi+j];
+                        const auto v = wfp4a8_pk_mul_f32(make_float2(acc[2*h], acc[2*h+1]), b[n][j]);
+                        values[h][n][j] = v;
+                    }
+                }
+            }
+            uint32_t words[4];
+            #pragma unroll
+            for (int h=0; h<2; ++h) {
+                float2 scaled[2][2];
+                #pragma unroll
+                for (int n=0; n<2; ++n) {
+                    #pragma unroll
+                    for (int j=0; j<2; ++j)
+                        scaled[n][j] = wfp4a8_pk_mul_f32(values[h][n][j], make_float2(r[h*2], r[h*2+1]));
+                }
+                const auto lo = __builtin_hcu_cvt_pk_fp8_f32(scaled[0][0].x, scaled[0][1].x, 0u, false);
+                const auto hi = __builtin_hcu_cvt_pk_fp8_f32(scaled[0][0].y, scaled[0][1].y, 0u, false);
+                words[2*h] = __builtin_hcu_cvt_pk_fp8_f32(scaled[1][0].x, scaled[1][1].x, lo, true);
+                words[2*h+1] = __builtin_hcu_cvt_pk_fp8_f32(scaled[1][0].y, scaled[1][1].y, hi, true);
+            }
+            vec<uint32_t,4> packed;
+            uint64_t dst;
+            asm volatile(
+                "ds_write2_b32 %2, %5, %6 offset0:0 offset1:64\n\t"
+                "ds_write2_b32 %2, %7, %8 offset0:128 offset1:192\n\t"
+                "ds_read_b64 %1, %4\n\t"
+                "s_waitcnt lgkmcnt(0)\n\t"
+                "ds_read_b128 %0, %3\n\t"
+                "s_waitcnt lgkmcnt(0)"
+                : "=&v"(packed), "=&v"(dst) : "v"(put), "v"(get), "v"(ptr),
+                  "v"(words[0]), "v"(words[1]), "v"(words[2]), "v"(words[3]) : "memory");
+            if (row < valid_m)
+                *reinterpret_cast<Out*>(dst+offset) = packed;
+        }
+    } else {
+        float2 b[2][4];
+        #pragma unroll
+        for (int n=0; n<2; ++n) {
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                const float* w = weight_scale + col + n*32 + q*8 + j*2;
+                b[n][j] = make_float2(w[0], w[1]);
+            }
+        }
+        #pragma unroll
+        for (int mi=0; mi<Rows/2; ++mi) {
+            const int row = 16*mi + low;
+            float2 v[2][4];
+            #pragma unroll
+            for (int n=0; n<2; ++n) {
+                #pragma unroll
+                for (int j=0; j<4; ++j) {
+                    v[n][j] = wfp4a8_pk_mul_f32(make_float2(c[n][2*mi][j], c[n][2*mi+1][j]),b[n][j]);
+                }
+            }
+            const float inv = ratios[row];
+            vec<uint32_t,4> packed;
+            #pragma unroll
+            for (int j=0; j<4; ++j) {
+                const auto a=wfp4a8_pk_mul_f32(v[0][j],make_float2(inv,inv));
+                const auto d=wfp4a8_pk_mul_f32(v[1][j],make_float2(inv,inv));
+                packed[j]=wfp4a8_pack4_fp8(a.x,a.y,d.x,d.y);
+            }
+            if (row < valid_m)
+                *reinterpret_cast<Out*>(combine_rows[row]+col+16*q)=packed;
         }
     }
 }
@@ -5014,11 +5309,11 @@ __device__ __forceinline__ void adjacent_l2_epilogue(
 }
 #endif
 
-template <uint32_t kCapacityBucket>
+template <uint32_t kCapacityBucket, bool Fp8Return, int H, int IH>
 __device__ __forceinline__ void l2(
     const int8_t* input, const int8_t* weight, const float* input_scale,
     const float* weight_scale, int valid_m, char* lds, float* ratios,
-    const uint64_t* combine_rows) {
+    const uint64_t* combine_rows, const float* peak, bool first, const float* route) {
     input = w4a8_uniform_ptr(input);
     weight = w4a8_uniform_ptr(weight);
     input_scale = w4a8_uniform_ptr(input_scale);
@@ -5026,16 +5321,20 @@ __device__ __forceinline__ void l2(
     constexpr int kRatioRows = kCapacityBucket == 512 ? kM80 : kMaxM;
     if constexpr (kWideTen<kCapacityBucket>) {
         if (valid_m > 144)
-            wfp4a8_w8_l2_prepare_scales<160, true>(input_scale, ratios, valid_m);
+            wfp4a8_w8_l2_prepare_scales<160, true, Fp8Return, H, IH>(input_scale, ratios, valid_m, peak, first ? combine_rows : nullptr, route);
         else
-            wfp4a8_w8_l2_prepare_scales<kRatioRows, true>(input_scale, ratios, valid_m);
+            wfp4a8_w8_l2_prepare_scales<kRatioRows, true, Fp8Return, H, IH>(input_scale, ratios, valid_m, peak, first ? combine_rows : nullptr, route);
     } else {
-    wfp4a8_w8_l2_prepare_scales<kRatioRows, kPrefill<kCapacityBucket>>(input_scale, ratios, valid_m);
+        wfp4a8_w8_l2_prepare_scales<kRatioRows, kPrefill<kCapacityBucket>, Fp8Return, H, IH>(
+            input_scale, ratios, valid_m, peak, first ? combine_rows : nullptr, route);
     }
     auto run = [&]<int M16Tiles>() {
         wfp4a8_acc_t c[2][2 * M16Tiles]{};
-        gemm<2304, 5120, M16Tiles, true, kCapacityBucket>(input, weight, lds, valid_m, ratios, c);
+        gemm<IH, H, M16Tiles, true, kCapacityBucket, Fp8Return>(input, weight, lds, valid_m, ratios, c);
 #if defined(__gfx938__)
+        if constexpr (Fp8Return)
+            fp8_l2_epilogue(weight_scale, ratios, combine_rows, valid_m, lds, c);
+        else
         if constexpr ((M16Tiles == 8 && kMatrixLayout<kCapacityBucket, true>) || (M16Tiles == 9 && kMlsNine<kCapacityBucket, true>) || (M16Tiles == 10 && kWideTen<kCapacityBucket>))
             adjacent_l2_epilogue(weight_scale, ratios, combine_rows, valid_m, lds, c);
         else if constexpr (M16Tiles >= 9 && kMlsNine<kCapacityBucket, true>)

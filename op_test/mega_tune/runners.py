@@ -190,12 +190,68 @@ class Wfp4a8DecodeRunner(MegaMoeRunner):
         megamoe.wfp4a8_mega_moe(y, w1_pair, w2_pair, sym_buf, activation_clamp=clamp, tactic=tactic)
 
 
+WFP4A8_PREFILL = "wfp4a8_prefill"
+
+
+class Wfp4a8PrefillRunner(Wfp4a8DecodeRunner):
+    """Reuse Packed8 weights, preprocessing and launch with the BM64 buffer and reference."""
+
+    def contract_meta(self, transport: str) -> Dict[str, str]:
+        return dict(super().contract_meta(transport), buffer_layout=WFP4A8_PREFILL)
+
+    def build_symm_buffer(
+        self,
+        megamoe: Any,
+        group: Any,
+        num_experts: int,
+        cap: int,
+        num_topk: int,
+        hidden: int,
+        ih: int,
+        transport: str,
+    ) -> Any:
+        return megamoe.get_symm_buffer_for_mega_moe(
+            group=group,
+            num_experts=num_experts,
+            num_max_tokens_per_rank=cap,
+            num_topk=num_topk,
+            hidden=hidden,
+            intermediate_hidden=ih,
+            mode="wfp4a8",
+            wfp4a8_decode=False,
+            peer_memory_mode=transport,
+        )
+
+    def compute_reference(
+        self,
+        x_bf16: torch.Tensor,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        raw_weights: Any,
+        rank: int,
+        world_size: int,
+        num_experts: int,
+        clamp: float,
+    ) -> torch.Tensor:
+        # The prefill epilogue clamps before SiLU and requantizes groups of 256.
+        from op_test.ci_test.test_mega_moe_wfp4a8 import reference_wfp4a8_ep
+
+        return reference_wfp4a8_ep(
+            x_bf16, topk_idx, topk_weights, *raw_weights, rank, world_size,
+            num_experts // world_size, clamp, l1_ngroup=1,
+        )
+
+
 RUNNER_TYPES: Dict[str, type[MegaMoeRunner]] = {
     "wfp4a8": Wfp4a8DecodeRunner,
 }
 
 
-def create_runner(quant_mode: str) -> MegaMoeRunner:
+def create_runner(quant_mode: str, buffer_layout: str = "decode_phased") -> MegaMoeRunner:
+    if quant_mode == "wfp4a8" and buffer_layout != "decode_phased":
+        if buffer_layout == WFP4A8_PREFILL:
+            return Wfp4a8PrefillRunner()
+        raise ValueError(f"Unsupported WFP4A8 buffer layout: {buffer_layout!r}")
     runner_type = RUNNER_TYPES.get(quant_mode)
     if runner_type is None:
         available = ", ".join(sorted(RUNNER_TYPES)) or "none"

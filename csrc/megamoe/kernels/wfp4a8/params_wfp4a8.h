@@ -37,7 +37,11 @@
 // Runtime debug level for the W4A8 tree only. A separate symbol from the W8A8
 // dg_dbug_level because both live in the same .so but in different TUs.
 #include <cstdio>
+#if defined(DG_MEGA_EXTERN_DEVICE_GLOBALS)
+extern __managed__ int dg_dbug_level_wfp4a8;
+#else
 __managed__ int dg_dbug_level_wfp4a8 = 2;
+#endif
 
 #define DG_TRACE_PRINTF(...)          do { if (dg_dbug_level_wfp4a8 >= 1) printf(__VA_ARGS__); } while(0)
 #define DG_DBUG_PRINTF(...)           do { if (dg_dbug_level_wfp4a8 >= 2) printf(__VA_ARGS__); } while(0)
@@ -53,6 +57,24 @@ __managed__ int dg_dbug_level_wfp4a8 = 2;
 #endif
 
 namespace deep_gemm::mega::wfp4a8 {
+
+namespace w8 {
+// The register pair for lane group g consumes K8 fragments g and g+4.
+__device__ __forceinline__ int matrix_column(int column) {
+    return (column & ~63) | ((column >> 1) & 24) | ((column & 8) << 2);
+}
+}  // namespace w8
+
+// Absolute clock64 stamps taken on thread 0 of each block. Subtract on the
+// host. Do not compare the raw stamps across blocks.
+struct W4A8BlockSpan {
+    uint64_t t_enter;
+    uint64_t t_pull_go;
+    uint64_t t_l1_enter;
+    uint64_t t_l1_exit;
+    uint64_t t_l2_exit;
+    uint32_t logical_id;
+};
 
 // Per-token source metadata for combine write-back (matches SM90 layout)
 struct TokenSrcMetadata {

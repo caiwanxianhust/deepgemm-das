@@ -1,10 +1,11 @@
 # MegaMoE 自动调优（Tune）使用说明
 
-这套工具用来给 MegaMoE 自动挑选不同 Token 数量下最快的内核配置：先在多卡上跑一遍候选内核测速，把比默认逻辑更快、且精度达标的结果保存成 JSON 配置表；线上推理时直接按表选核，找不到合适配置就自动退回原来的 C++ 默认逻辑。
+这套工具按 Token 数量为 MegaMoE 挑选内核配置。离线多卡测试将通过精度与性能门槛的结果保存到 JSON 配置表。线上推理时按表选核，找不到合适配置就回退 C++ 默认逻辑。
 
 > **当前状态说明**
-> - 目前已接入 **WFP4A8 Decode**（gfx938，15 个候选核 + Stage-2 `overlap_threshold`/`pull_blocks` 通信轴搜索），并在 `deepgemm/mega/configs/gfx938/wfp4a8/ipc/hipc_n32_tile256_bf8/decode_phased/` 下提供实测配置表。
-> - **现有的 FP8、INT8、W4A8 及 WFP4A8 Prefill 完全沿用原来的代码路径**，不会受到任何影响，也不需要额外配置环境变量。
+> - **WFP4A8 Decode**（gfx938，15 个候选核 + Stage-2 `overlap_threshold`/`pull_blocks` 通信轴搜索），并在 `deepgemm/mega/configs/gfx938/wfp4a8/ipc/hipc_n32_tile256_bf8/decode_phased/` 下提供实测配置表。
+> - **WFP4A8 Prefill** 已接入 BM64、Packed8、NG1、FP8 回传实例。调优按固定容量隔离，未命中表时使用对应布局的 C++ 默认值。使用流程见 [Prefill 调优](#prefill)。
+> - FP8、INT8、W4A8 沿用原有路径。
 > - 如果要把其他精度接入这套调优流程，请看 [**接入指南（ADAPTATION_GUIDE.md）**](ADAPTATION_GUIDE.md)。
 
 ---
@@ -19,7 +20,7 @@
 | `op_test/mega_tune/runners.py` | 各精度的测速适配器（负责建 Buffer、造权重、算标准参考值、启动算子） |
 | `op_test/mega_tune/driver.py` | **调优总入口**：检查卡是否空闲、拉起多卡测速、防卡死自动重启、最后自动生成配置表 |
 | `op_test/mega_tune/worker_bench.py` | 实际跑多卡测速的工作进程（自动做精度校验和冷缓存测速） |
-| `op_test/mega_tune/aggregate_configs.py` | 把测速结果 CSV 汇总成三级 JSON 配置表，并生成对比报告 |
+| `op_test/mega_tune/aggregate_configs.py` | 把测速结果 CSV 汇总成 JSON 配置表，并生成对比报告 |
 | `op_test/mega_tune/tests/` | 框架自检测试（改代码后跑一遍确认没改坏） |
 
 ---
@@ -28,10 +29,10 @@
 
 1. **全量编译**：用默认的 `DG_MEGA_BUILD_MODE=tune_full` 编译，把所有候选核都编进去。
 2. **多卡跑测速**：用 `driver.py` 跑指定的场景 YAML。脚本会自动检查 GPU 是否空闲，自动把原来的 C++ 默认核（`__cpp_heuristic__`）一起拉进来当基准，按不同 Token 数测精度和耗时，结果实时追加到 `raw_results.csv`。
-3. **自动出配置表**：测速结束后，`driver.py` 会自动调用 `aggregate_configs.py`：
-   - 过滤掉精度不达标、负载不均时退化严重、或者比 C++ 默认还慢的候选；
-   - 如果某个 Token 档位没有任何候选比默认快，会明确记录“回退到 C++ 默认”，运行时绝不会乱借用相邻档位的核；
-   - 最终在 `deepgemm/mega/configs/<架构>/<精度>/<通信方式>/<权重布局>/` 下生成 **精确形状表（Exact）**、**通用形状表（Shape）** 和 **兜底表（DEFAULT）** 三级 JSON。
+3. **自动出配置表**。测速结束后，`driver.py` 会自动调用 `aggregate_configs.py`。
+   - 过滤精度不达标、热点路由退化超过 3% 或综合分数退化超过 0.5% 的候选。
+   - 某个 Token 档位没有候选通过时，明确记录“回退到 C++ 默认”。
+   - Decode 生成 Exact、Shape、DEFAULT 三级 JSON。WFP4A8 Prefill 仅生成按容量区分的 Exact 表。
 4. **验证与精简打包**：用 `inspect` 检查查表结果；确认无误后，发版时加上 `DG_MEGA_BUILD_MODE=release_pruned`，只编译配置表里用到的核，大幅减小编译时间和 `.so` 体积。
 
 ---
@@ -90,6 +91,30 @@ python3 op_test/mega_tune/driver.py \
 - `--candidate-timeout 60` 控制候选执行和退出超时，单位为秒。只有有效的候选心跳超时才记录 `TIMEOUT_HANG` 并自动续测。启动、准备、退出或心跳丢失导致的超时会终止任务并报错。
 - `--emit-only`：不跑 GPU，直接用目录里已有的 `raw_results.csv` 重新生成 JSON 和报告。
 - `--no-prune`：关闭寄存器溢出、分块利用率和首轮性能筛选。所有 rank 仍须满足 CTA 驻留要求，以免全网格同步挂起。
+
+<a id="prefill"></a>
+### WFP4A8 Prefill 调优
+
+用例 [wfp4a8_prefill_cases.yml](cases/wfp4a8_prefill_cases.yml) 选择 `quant_mode: wfp4a8` 和 `buffer_layout: wfp4a8_prefill`。不传布局的旧 WFP4A8 调优用例默认选择 `decode_phased`。线上建 buffer 仍按 `wfp4a8_decode` 和 `DG_MEGA_WFP4A8_DECODE` 选择阶段。显式指定 `wfp4a8_decode=False` 时，T=256 也能用 Prefill。
+
+```bash
+# 在目标设备检查 V4.1 EP8 容量为 1024 时的候选和实际调度参数
+python3 -m deepgemm.mega.tune inspect \
+  --mode wfp4a8 --buffer-layout wfp4a8_prefill --shape 6,5120,2304 \
+  --experts 384 --ep 8 --capacity 1024 --tokens 256,1024
+
+# 先单独测 1024，去掉 --only-cases 可测全部容量。每次重新调优用新目录。
+out=$(mktemp -d /tmp/mega_prefill.XXXXXXXX)
+python3 op_test/mega_tune/driver.py \
+  --cases op_test/mega_tune/cases/wfp4a8_prefill_cases.yml \
+  --only-cases v41_ep8_cap1024 --output-dir "$out" --config-root "$out/configs" \
+  --cache-mode cold --warmup 5 --iters 20 --repeats 5 --check-rank-imbalance
+```
+
+- YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。初次调优建议分开测等容量和固定 8192 的变长输入。每个容量用不同的 case 名，同一输出目录下的 `raw_results.meta.json` 记录各 case 的容量、输入桶和已编译候选。
+- Runner 固定 NG1，使用 Prefill CI 的分组 FP8 参考。先在均衡输入上逐 rank 校验有限值、余弦 ≥ 0.999 和相对 L2 ≤ 0.03。再对均衡与热点两种路由计时，分数为 0.6 × 均衡中位数 + 0.4 × 热点中位数。Graph 捕获 `runner.launch`，输入预处理在计时区间外。`--check-rank-imbalance` 在写入 OK 之前检查每个候选在含空 rank 的输入上有无 NaN 或 Inf，失败与超时的候选不参与选优。
+- Stage 2 搜索 `num_dispatch_ctas` 以及成对的 `prepull_experts`、`pull_ctas`。省略该对参数使用本档默认值，0/0 关闭预拉取。运行前清除 `W4A8_GRID`、`W4A8_NDISP`、`W4A8_WFP4A8_W8`、`W4A8_L1_PREPULL_EXPERTS` 和 `W4A8_L1_PULL_SMS` 等手动覆盖。
+- 配置按容量、拓扑与 CU 隔离。64 CU 文件名示例为 `wfp4a8_prefill/E384_EP8_TK6_H5120_IH2304_CAP1024_CU64.json`。使用实测的本地 T 作为键。未测 T、输入桶不匹配、无合法候选时走同布局 C++ 默认。Prefill 数据不生成跨布局的初始化策略。发布前另测含预处理的完整前向并核对各 rank 的派发。
 
 ### 3. 多机调优（`torchrun` + HIP Fabric）
 

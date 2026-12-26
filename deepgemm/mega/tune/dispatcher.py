@@ -26,7 +26,7 @@ import warnings
 class InitContract:
     quant_mode: str        # "w8a8_fp8" | "w8a8_int8" | "w4a8" | "wfp4a8"
     weight_layout: str     # Includes int4_pair32_gupair_fast3 for W4A8 decode.
-    buffer_layout: str     # unified_full/ring, decode_phased, w4a8_local_tile/decode_phased
+    buffer_layout: str     # e.g. decode_phased, wfp4a8_prefill
     transport: str         # "ipc" | "fabric"
     scale_mode: Optional[str] = None
 
@@ -113,13 +113,16 @@ class MegaMoeDispatcher:
         pool_tokens: int,
         ring_pool_tokens: int,
         kernel_metas: Dict[str, Any],
-        build_launch_config: Callable[[str, Dict[str, Any]], Any],
+        build_launch_config: Callable[..., Any],
         config_root: Optional[Path] = None,
         rank_idx: int = 0,
+        input_bucket: int = 0,
     ):
         self.arch = arch
         self.num_cus = int(num_cus)
         self.contract = contract
+        self.input_bucket = int(input_bucket)
+        self._is_prefill = contract.buffer_layout == "wfp4a8_prefill"
         self.num_experts = int(num_experts)
         self.num_ranks = int(num_ranks)
         self.num_topk = int(num_topk)
@@ -135,9 +138,14 @@ class MegaMoeDispatcher:
             else Path(__file__).resolve().parent.parent / "configs"
         )
 
-        # 1. Pre-filter candidates by pool/ring BM divisibility constraints.
+        # 1. Filter candidates by input layout and pool/ring BM divisibility.
         self.valid_metas: Dict[str, Any] = {}
         for kid, meta in kernel_metas.items():
+            if self._is_prefill and (
+                not self.input_bucket or meta.get("input_bucket") != self.input_bucket
+                or not meta.get("fp8_return", False)
+            ):
+                continue
             bm = int(meta["bm"])
             if contract.buffer_layout in ("unified_full", "unified_ring"):
                 if pool_tokens > 0 and pool_tokens % bm != 0:
@@ -153,7 +161,7 @@ class MegaMoeDispatcher:
         self._logged_buckets: set = set()
 
         # 3. Check environment overrides (DG_MEGA_TACTIC > legacy env > JSON tables).
-        self._pinned_tactic = self._resolve_env_override() if self.valid_metas else None
+        self._pinned_tactic = self._resolve_env_override() if self.valid_metas or self._is_prefill else None
         self._tables: List[Tuple[str, str, str, List[float], Dict[float, Optional[MoeTactic]]]] = []
         if self.valid_metas and self._pinned_tactic is None:
             self._load_candidate_tables(
@@ -161,7 +169,7 @@ class MegaMoeDispatcher:
                 self.num_experts, self.num_ranks, self.num_topk,
                 self.hidden, self.intermediate_hidden,
             )
-        self._registered_fallback = None
+        self._registered_fallback = MoeTactic(kernel_id="") if self._is_prefill else None
 
         if self._log_tactic and self._rank_idx == 0:
             if self._pinned_tactic is not None:
@@ -173,7 +181,7 @@ class MegaMoeDispatcher:
                 )
             else:
                 table_desc = [f"{src}:{p}" for src, p, _, _, _ in self._tables]
-                fallback = (self._registered_fallback.kernel_id
+                fallback = (self._registered_fallback.kernel_id or "cpp_fallback"
                             if self._registered_fallback is not None else "cpp_fallback")
                 print(
                     f"[MegaMoE Tactic] init contract={contract} candidates={len(self.valid_metas)} "
@@ -189,10 +197,32 @@ class MegaMoeDispatcher:
     def loaded_table_paths(self) -> List[Tuple[str, str]]:
         return [(src, path_str) for src, path_str, _, _, _ in self._tables]
 
+    def _prefill_launch_is_supported(self, meta: Dict[str, Any], launch: Dict[str, Any]) -> bool:
+        # BM64 has a fixed grid for this instance. Dispatch shards are
+        # claimed dynamically and can outnumber the CTAs on that grid.
+        keys = {"ctas_per_cu", "grid_size", "num_dispatch_ctas", "prepull_experts", "pull_ctas"}
+        if any(k not in keys or type(v) is not int for k, v in launch.items()):
+            return False
+        cpc = int(meta["ctas_per_cu"])
+        grid = self.num_cus * cpc
+        if not 1 <= grid <= 240 or launch.get("grid_size", 0) not in (0, grid):
+            return False
+        if launch.get("ctas_per_cu", 0) not in (0, cpc):
+            return False
+        if not 0 <= launch.get("num_dispatch_ctas", 0) <= 240:
+            return False
+        e = launch.get("prepull_experts", -1)
+        p = launch.get("pull_ctas", -1)
+        return (e, p) in ((-1, -1), (0, 0)) or (
+            1 <= e <= self.num_experts // self.num_ranks and 1 <= p <= grid
+        )
+
     def _launch_is_supported(self, kernel_id: str, launch: Dict[str, Any]) -> bool:
         meta = self.valid_metas.get(kernel_id)
         if meta is None or not isinstance(launch, dict):
             return False
+        if self._is_prefill:
+            return self._prefill_launch_is_supported(meta, launch)
         try:
             ndisp = int(launch.get("num_dispatch_ctas", 0) or 0)
             cpc = int(launch.get("ctas_per_cu", 0) or 0)
@@ -245,10 +275,14 @@ class MegaMoeDispatcher:
                 f"(supported_ndisp={self.valid_metas[kernel_id].get('supported_ndisp')})"
             )
         meta = self.valid_metas[kernel_id]
+        if self._is_prefill:
+            config = self._build_launch_config(self.contract.quant_mode, rt, self.contract.buffer_layout)
+        else:
+            config = self._build_launch_config(self.contract.quant_mode, rt)
         return MoeTactic(
             kernel_id=kernel_id,
             kernel_handle=int(meta["handle"]),
-            launch_config=self._build_launch_config(self.contract.quant_mode, rt),
+            launch_config=config,
             launch=rt,
             source=source,
         )
@@ -328,6 +362,9 @@ class MegaMoeDispatcher:
         if override:
             return [("env_file", Path(override))]
         base_bl = self._config_root / arch / c.quant_mode / c.transport / c.weight_layout / c.buffer_layout
+        if self._is_prefill:
+            stem = f"E{e}_EP{ep}_TK{topk}_H{h}_IH{ih}_CAP{self.num_max_tokens_per_rank}_CU{num_cus}"
+            return [("exact", base_bl / f"{stem}.json")]
         base_legacy = self._config_root / arch / c.quant_mode / c.transport / c.weight_layout
         stems = [
             ("exact",   f"E{e}_EP{ep}_TK{topk}_H{h}_IH{ih}"),
@@ -362,7 +399,7 @@ class MegaMoeDispatcher:
             if cand.get("mode") == "cpp_fallback":
                 return MoeTactic(kernel_id="", source=f"{source}_fb{idx}_cpp_fallback")
             kid = cand.get("kernel_id", "")
-            if not kid:
+            if not isinstance(kid, str) or not kid:
                 continue
             launch = cand.get("launch", {})
             if launch is None:
@@ -371,15 +408,35 @@ class MegaMoeDispatcher:
                 continue
             if self._launch_is_supported(kid, launch):
                 eff_source = source if idx == 0 else f"{source}_fb{idx}"
-                return self.make_tactic(kid, launch, source=eff_source)
+                try:
+                    return self.make_tactic(kid, launch, source=eff_source)
+                except (RuntimeError, ValueError, TypeError, OverflowError):
+                    if not self._is_prefill:
+                        raise
+                    # A stale override must not hide a compatible fallback.
+                    continue
         return None
+
+    def _prefill_table_matches(self, meta: Dict[str, Any]) -> bool:
+        c = self.contract
+        expected = {
+            "arch": self.arch, "num_cus": self.num_cus,
+            "quant_mode": c.quant_mode, "transport": c.transport,
+            "weight_layout": c.weight_layout, "buffer_layout": c.buffer_layout,
+            "scale_mode": c.scale_mode, "num_experts": self.num_experts,
+            "num_ranks": self.num_ranks, "num_topk": self.num_topk,
+            "hidden": self.hidden, "intermediate_hidden": self.intermediate_hidden,
+            "capacity": self.num_max_tokens_per_rank, "input_bucket": self.input_bucket,
+            "return_format": "fp8", "l1_ngroup": 1, "bucket_key": "tokens_per_rank",
+        }
+        return all(k in meta and type(meta[k]) is type(v) and meta[k] == v for k, v in expected.items())
 
     def _load_candidate_tables(self, arch: str, num_cus: int, c: InitContract,
                                e: int, ep: int, topk: int, h: int, ih: int) -> None:
         for source, path in self._candidate_paths(arch, num_cus, c, e, ep, topk, h, ih):
-            if not path.is_file():
-                continue
             try:
+                if not path.is_file():
+                    continue
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(data, dict):
                     raise ValueError("top-level JSON must be an object")
@@ -400,7 +457,11 @@ class MegaMoeDispatcher:
                         stacklevel=2,
                     )
                     continue
-                if meta.get("bucket_key") and str(meta["bucket_key"]) != "expected_tokens_per_expert":
+                if self._is_prefill:
+                    version = data.get("schema_version")
+                    if type(version) is not int or version != 2 or not self._prefill_table_matches(meta):
+                        continue
+                elif meta.get("bucket_key") and str(meta["bucket_key"]) != "expected_tokens_per_expert":
                     warnings.warn(
                         f"[MegaMoE Tactic] Ignoring table {path}: unsupported bucket_key={meta['bucket_key']!r}",
                         RuntimeWarning,
@@ -420,16 +481,27 @@ class MegaMoeDispatcher:
                 bucket_map: Dict[float, Optional[MoeTactic]] = {}
                 has_any_valid = False
                 for k_str, item in raw_buckets.items():
+                    if self._is_prefill:
+                        # Reject aliases such as "0256" that would overwrite an
+                        # exact measured bucket, and leave T=0 to the default.
+                        if (len(k_str) > len(str(self.num_max_tokens_per_rank)) or
+                                not k_str.isascii() or not k_str.isdecimal() or k_str.startswith("0")):
+                            continue
+                        key = int(k_str)
+                        if key > self.num_max_tokens_per_rank:
+                            continue
+                    else:
+                        key = float(k_str)
                     tactic = self._resolve_bucket_entry(item, source=source) if isinstance(item, dict) else None
                     # Keep the original bucket key (None if all candidates are invalid)
                     # so select() falls through to the next table instead of clamping
                     # to a neighboring bucket in this table.
-                    bucket_map[float(k_str)] = tactic
+                    bucket_map[key] = tactic
                     if tactic is not None:
                         has_any_valid = True
                 if has_any_valid:
                     self._tables.append((source, str(path), empty_policy, sorted(bucket_map.keys()), bucket_map))
-            except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
                 warnings.warn(
                     f"[MegaMoE Tactic] Ignoring unreadable/corrupted config table {path}: {exc}",
                     RuntimeWarning,
@@ -453,14 +525,21 @@ class MegaMoeDispatcher:
             return self._pinned_tactic
 
         for _source, _path_str, empty_policy, keys, bucket_map in self._tables:
-            expected = self.compute_expected(num_tokens, tokens_all_ranks, empty_policy)
-            idx = bisect_left(keys, expected - 1e-5)
-            sel_key = keys[idx] if idx < len(keys) else keys[-1]
-            tactic = bucket_map[sel_key]
+            if self._is_prefill:
+                # Only measured local T values are valid for this capacity.
+                sel_key = num_tokens
+                tactic = bucket_map.get(sel_key)
+            else:
+                expected = self.compute_expected(num_tokens, tokens_all_ranks, empty_policy)
+                idx = bisect_left(keys, expected - 1e-5)
+                sel_key = keys[idx] if idx < len(keys) else keys[-1]
+                tactic = bucket_map[sel_key]
             if tactic is None:
                 continue
             if self._log_tactic and self._rank_idx == 0 and sel_key not in self._logged_buckets:
                 self._logged_buckets.add(sel_key)
+                if self._is_prefill:
+                    expected = self.compute_expected(num_tokens, tokens_all_ranks, empty_policy)
                 print(
                     f"[MegaMoE Tactic] rank=0 T={num_tokens} (epe={expected:.4f} -> bucket={sel_key}) "
                     f"-> {tactic.kernel_id or '<cpp_fallback>'} launch={tactic.launch} (source={tactic.source})",

@@ -30,6 +30,7 @@ EXEC_SCHEDULE_MAP = {
     "wfp4a8_decode": 5,
     "w4a8_decode_phased": 6,
     "w4a8_decode_pdl": 7,
+    "wfp4a8_prefill": 8,
 }
 
 L1_TAIL_MAP = {
@@ -43,11 +44,23 @@ TRAIT_PACK_SCATTER = 1 << 0
 TRAIT_FUSE_COMPLETION = 1 << 1
 TRAIT_PACK_FUSED = TRAIT_PACK_SCATTER | TRAIT_FUSE_COMPLETION
 
+# Match Wfp4a8PrefillTileSpec in core/mega_moe_contract.h.
+TRAIT_FP8_RETURN = 1 << 2
+WFP4A8_PREFILL_TRAITS = {
+    "b512_fp8":  TRAIT_FP8_RETURN | (1 << 3),
+    "b1024_fp8": TRAIT_FP8_RETURN | (1 << 4),
+    "b8192_fp8": TRAIT_FP8_RETURN | (1 << 5),
+}
+
 # Built-in C++ default fallback kernel_ids that must never be pruned away in release_pruned.
 BUILTIN_SAFE_FALLBACK_IDS = (
     "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
     "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
     "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
+    # WFP4A8 Prefill selects a default kernel for each input bucket.
+    "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b512_fp8",
+    "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b1024_fp8",
+    "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b8192_fp8",
 )
 
 _KERNEL_ID_RE = re.compile(
@@ -60,7 +73,7 @@ _KERNEL_ID_RE = re.compile(
     r"(?:_pin(?P<pin>\d+))?"
     r"(?:_g(?P<qg>\d+))?"
     r"(?:_(?P<tail>tail12|mix4))?"
-    r"(?:_(?P<trait>pf|ps|fc|t0x[0-9a-fA-F]+))?$"
+    r"(?:_(?P<trait>pf|ps|fc|t0x[0-9a-fA-F]+|b\d+_fp8))?$"
 )
 
 
@@ -91,7 +104,11 @@ def parse_kernel_id(kernel_id: str) -> Dict[str, int]:
     qg = int(m.group("qg")) if m.group("qg") else 0
     tail_str = m.group("tail") or "standard"
     trait_str = m.group("trait")
-    if trait_str is None:
+    if sched_str == "wfp4a8_prefill":
+        if trait_str not in WFP4A8_PREFILL_TRAITS:
+            raise ValueError(f"Invalid WFP4A8 Prefill suffix in {kernel_id!r}")
+        traits = WFP4A8_PREFILL_TRAITS[trait_str]
+    elif trait_str is None:
         traits = TRAIT_NONE
     elif trait_str == "pf":
         traits = TRAIT_PACK_FUSED

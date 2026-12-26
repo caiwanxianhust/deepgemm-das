@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "core/mega_moe_registry.h"
+#include "core/wfp4a8_prefill.h"
 
 template <typename Enum>
 void check_enum_bijection(std::initializer_list<Enum> values, Enum (*parse)(std::string_view)) {
@@ -31,7 +32,51 @@ void check_enum_bijection(std::initializer_list<Enum> values, Enum (*parse)(std:
     }
 }
 
+// Query and launch share this resolver. Cover both CU counts without a device.
+void check_prefill_plans() {
+    using namespace deep_gemm::mega;
+    using namespace deep_gemm::mega::wfp4a8;
+    auto check = [](int cus, int t, int capacity, int bucket, int d, int e, int p) {
+        const auto plan = resolve_prefill_plan(6, t, capacity, cus, {});
+        assert(plan.grid == 2 * cus && plan.kernel_bucket == bucket && plan.waves == 8);
+        assert(plan.dispatch_shards == d && plan.prepull_experts == e && plan.pull_ctas == p);
+    };
+    check(64, 256, 256, 512, 4, 6, 6);
+    check(64, 512, 512, 512, 8, 2, 14);
+    check(64, 1024, 1024, 1024, 13, 1, 12);
+    check(64, 2048, 2048, 1024, 26, 1, 14);
+    check(64, 4096, 4096, 8192, 26, 1, 13);
+    check(64, 8192, 8192, 8192, 24, 1, 14);
+    check(64, 256, 4096, 8192, 4, 6, 6);
+    check(64, 256, 8192, 8192, 8, 2, 24);
+    check(64, 0, 512, 512, 8, 0, 0);
+    check(72, 256, 4096, 8192, 24, 0, 0);
+    check(72, 256, 8192, 8192, 4, 2, 12);
+    check(72, 4096, 4096, 8192, 24, 1, 22);
+    check(72, 4096, 8192, 8192, 26, 1, 20);
+    assert(prefill_input_bucket(6, 320, 64) == 0);
+    assert(prefill_input_bucket(6, 512, 80) == 0);
+    assert(prefill_input_bucket(3, 2048, 72) == 1024);
+    assert(prefill_input_bucket(8, 8192, 64) == 512);
+    LaunchConfig cfg{};
+    cfg.num_dispatch_ctas = 240;
+    cfg.extra = Wfp4a8PrefillExtraLaunch{0, 0};
+    const auto plan = resolve_prefill_plan(6, 256, 256, 64, cfg);
+    assert(plan.dispatch_shards == 240 && !plan.prepull_experts && !plan.pull_ctas);
+    cfg.extra = Wfp4a8PrefillExtraLaunch{48, 128};
+    assert(valid_prefill_schedule(cfg, 48, 64));
+    assert(!valid_prefill_schedule(cfg, 32, 64));
+    cfg.extra = Wfp4a8PrefillExtraLaunch{0, 1};
+    assert(!valid_prefill_schedule(cfg, 48, 64));
+    cfg.extra = Wfp4a8DecodeExtraLaunch{};
+    assert(!valid_prefill_schedule(cfg, 48, 64));
+    cfg.extra = NoExtraLaunch{};
+    cfg.num_dispatch_ctas = 241;
+    assert(!valid_prefill_schedule(cfg, 48, 64));
+}
+
 int main() {
+    check_prefill_plans();
     using namespace deep_gemm::mega;
 
     check_enum_bijection<DType>({
@@ -40,7 +85,8 @@ int main() {
     check_enum_bijection<WeightLayout>({
         WeightLayout::W6_INTERLEAVE8, WeightLayout::FP8_PAIR32_SEP,
         WeightLayout::FP4_PAIR32_GUPAIR_FAST5, WeightLayout::HIPC_N32_TILE256,
-        WeightLayout::HIPC_N32_PLAIN, WeightLayout::INT4_PAIR32_GUPAIR_FAST3}, parse_weight_layout);
+        WeightLayout::HIPC_N32_PLAIN, WeightLayout::INT4_PAIR32_GUPAIR_FAST3,
+        WeightLayout::HIPC_N32_TILE256_BF8}, parse_weight_layout);
     check_enum_bijection<ScaleMode>({
         ScaleMode::CHANNELWISE_FP32, ScaleMode::CHANNELWISE_FP32_DIV16,
         ScaleMode::CHANNELWISE_FP32_X64_L1_GUPAIR,
@@ -48,11 +94,12 @@ int main() {
     check_enum_bijection<BufferLayout>({
         BufferLayout::UNIFIED_FULL, BufferLayout::UNIFIED_RING,
         BufferLayout::DECODE_PHASED, BufferLayout::W4A8_LOCAL_TILE,
-        BufferLayout::W4A8_DECODE_PHASED}, parse_buffer_layout);
+        BufferLayout::W4A8_DECODE_PHASED, BufferLayout::WFP4A8_PREFILL}, parse_buffer_layout);
     check_enum_bijection<ExecSchedule>({
         ExecSchedule::DECODE_PHASED, ExecSchedule::SPLIT_LL, ExecSchedule::SPLIT_HT,
         ExecSchedule::W4A8_SMEM, ExecSchedule::W4A8_LOCAL, ExecSchedule::WFP4A8_DECODE,
-        ExecSchedule::W4A8_DECODE_PHASED, ExecSchedule::W4A8_DECODE_PDL}, parse_exec_schedule);
+        ExecSchedule::W4A8_DECODE_PHASED, ExecSchedule::W4A8_DECODE_PDL,
+        ExecSchedule::WFP4A8_PREFILL}, parse_exec_schedule);
 
     assert(std::string(to_string(WeightLayout::INT4_PAIR32_GUPAIR_FAST3)) == "int4_pair32_gupair_fast3");
     assert(std::string(to_string(ScaleMode::CHANNELWISE_FP32_DIV16_L1_GUPAIR_Q256)) ==
@@ -105,6 +152,10 @@ int main() {
         Wfp4a8DecodeTileSpec<16, 64, 64, 2, 6>::kDesc,
         Wfp4a8DecodeTileSpec<16, 256, 256, 4, 4>::kDesc,
         Wfp4a8DecodeTileSpec<64, 256, 256, 8, 2>::kDesc,
+        // WFP4A8 Prefill capacity buckets use different templates.
+        Wfp4a8PrefillTileSpec<512>::kDesc,
+        Wfp4a8PrefillTileSpec<1024>::kDesc,
+        Wfp4a8PrefillTileSpec<8192>::kDesc,
         // W8A8 FP8 Decode
         W8a8DecodeTileSpec<16, 128, 256, 4, 3, true,  true>::kDesc,
         W8a8DecodeTileSpec<16, 128, 256, 4, 3, false, false>::kDesc,
@@ -151,6 +202,19 @@ int main() {
             d.quant_group = 256;
             specs.push_back(d);
         }
+    }
+
+    const std::string prefill = "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256";
+    for (const unsigned bucket : {512u, 1024u, 8192u}) {
+        const auto d = parse_kernel_id(prefill + "_b" + std::to_string(bucket) + "_fp8");
+        assert(d.input_bucket() == bucket);
+        assert((d.traits & kTraitFp8Return) != 0);
+    }
+    for (const auto* suffix : {"", "_b512", "_b4096_fp8", "_b512_b1024_fp8", "_pf_b512_fp8"}) {
+        try {
+            parse_kernel_id(prefill + suffix);
+            assert(false && "Malformed Prefill kernel ID accepted");
+        } catch (const std::invalid_argument&) {}
     }
 
     std::unordered_set<uint64_t> seen_hashes;

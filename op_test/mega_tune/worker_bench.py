@@ -32,7 +32,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from runners import MegaMoeRunner, create_runner
+from runners import MegaMoeRunner, WFP4A8_PREFILL, create_runner
 
 if TYPE_CHECKING:
     import torch
@@ -102,7 +102,7 @@ def _file_sha256(path: Optional[str]) -> str:
     return h.hexdigest()
 
 
-def assert_no_tactic_env_overrides(quant_mode: str) -> None:
+def assert_no_tactic_env_overrides(quant_mode: str, buffer_layout: str = "decode_phased") -> None:
     """Refuse to run offline tuning if tactic-overriding env vars are active."""
     from deepgemm.mega.tune.dispatcher import _LEGACY_OVERRIDE_ENVS
 
@@ -110,13 +110,22 @@ def assert_no_tactic_env_overrides(quant_mode: str) -> None:
     for key in ("DG_MEGA_TACTIC", "DG_MEGA_CONFIG", *_LEGACY_OVERRIDE_ENVS.get(quant_mode, ())):
         if os.environ.get(key, "").strip() != "":
             bad.append(f"{key}={os.environ[key]!r}")
+    if buffer_layout == WFP4A8_PREFILL:
+        for key in ("W4A8_GRID", "W4A8_NDISP", "W4A8_WFP4A8_W8",
+                    "W4A8_L1_PREPULL_EXPERTS", "W4A8_L1_PULL_SMS"):
+            if os.environ.get(key, ""):
+                bad.append(f"{key}={os.environ[key]!r}")
+        for key in ("W4A8_L1_NGROUP", "DG_EXPERIMENT_WFP4A8_PACKED8", "W4A8_LOCAL_CONTROL_CACHED"):
+            if os.environ.get(key, "1") != "1":
+                bad.append(f"{key}={os.environ[key]!r}")
     if bad:
         raise RuntimeError(
             "Unset tactic-override environment variables before offline tuning "
             f"(they would override all benchmark candidates and pollute CSV): {', '.join(bad)}"
         )
 
-CSV_FIELDS = [
+
+BASE_CSV_FIELDS = [
     "case_name",
     "arch",
     "num_cus",
@@ -145,6 +154,8 @@ CSV_FIELDS = [
     "spill_bytes",
     "max_occ_per_cu",
 ]
+PREFILL_FIELDS = ("capacity", "input_bucket", "return_format", "l1_ngroup")
+CSV_FIELDS = [*BASE_CSV_FIELDS, *PREFILL_FIELDS]
 
 
 def _make_routing_inputs(
@@ -260,11 +271,21 @@ def _validate_or_write_run_meta(
     resume: bool,
     force_resume: bool,
     rank: int,
+    case_name: Optional[str] = None,
+    case_meta: Optional[Dict[str, Any]] = None,
 ) -> None:
     meta_path = _meta_path_for_csv(csv_path)
+    cases = {}
     csv_has_data = csv_path.is_file() and csv_path.stat().st_size > 0
     if csv_has_data:
         action = "--resume" if resume else "appending to existing CSV"
+        # --force-resume can waive provenance checks, but changing the CSV
+        # column layout mid-file would silently lose the Prefill context.
+        if "buffer_layout" in run_meta:
+            fields = CSV_FIELDS if run_meta["buffer_layout"] == WFP4A8_PREFILL else BASE_CSV_FIELDS
+            with csv_path.open("r", encoding="utf-8", newline="") as f:
+                if next(csv.reader(f), None) != fields:
+                    raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
         if not meta_path.is_file():
             if not force_resume:
                 raise RuntimeError(
@@ -275,8 +296,11 @@ def _validate_or_write_run_meta(
         else:
             existing = json.loads(meta_path.read_text(encoding="utf-8"))
             mismatches = []
+            cases = existing.get("prefill_cases", {})
+            if case_name in cases and cases[case_name] != case_meta:
+                mismatches.append(f"prefill contract changed for case {case_name!r}")
             for key, expected_val in run_meta.items():
-                actual_val = existing.get(key)
+                actual_val = existing.get(key, False if key == "check_rank_imbalance" else None)
                 if actual_val != expected_val:
                     mismatches.append(f"{key}: existing={actual_val!r} != current={expected_val!r}")
             if mismatches and not force_resume:
@@ -285,9 +309,16 @@ def _validate_or_write_run_meta(
                     + "; ".join(mismatches)
                     + ". Use a new output file or pass --force-resume."
                 )
-    if rank == 0 and (not meta_path.is_file() or force_resume):
+    # A driver invocation can append several capacities to the same CSV.
+    # Keep the shared provenance strict and isolate per-case bucket/spec hashes.
+    if rank == 0 and (not csv_has_data or force_resume or case_name is not None):
+        if case_name is not None:
+            cases[case_name] = case_meta
+            run_meta = dict(run_meta, prefill_cases=cases)
         meta_path.parent.mkdir(parents=True, exist_ok=True)
-        meta_path.write_text(json.dumps(run_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp = meta_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(run_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        tmp.replace(meta_path)
 
 
 def _row_matches_context(row: Dict[str, Any], expected_ctx: Optional[Dict[str, Any]]) -> bool:
@@ -332,6 +363,11 @@ def _load_resume_state(
                     stage1_scores.setdefault((cname, tok), {})[kid] = float(row["score_ms"])
                 elif str(row.get("stage")) == "2":
                     stage2_scores.setdefault((cname, tok), {})[(kid, ljson)] = float(row["score_ms"])
+            elif row.get("buffer_layout") == WFP4A8_PREFILL:
+                if ljson == "{}":
+                    stage1_scores.get((cname, tok), {}).pop(kid, None)
+                else:
+                    stage2_scores.get((cname, tok), {}).pop((kid, ljson), None)
     return done, stage1_scores, stage2_scores
 
 
@@ -339,7 +375,9 @@ def _append_csv_row(csv_path: Path, row: Dict[str, Any]) -> None:
     write_header = not csv_path.is_file() or csv_path.stat().st_size == 0
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_path.open("a", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        # Keep the original Decode header for compatibility with existing runs.
+        fields = CSV_FIELDS if row["buffer_layout"] == WFP4A8_PREFILL else BASE_CSV_FIELDS
+        writer = csv.DictWriter(f, fieldnames=fields)
         if write_header:
             writer.writeheader()
         writer.writerow(row)
@@ -354,6 +392,29 @@ def _write_heartbeat(hb_path: Optional[Path], payload: Dict[str, Any]) -> None:
     tmp = hb_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload), encoding="utf-8")
     tmp.replace(hb_path)
+
+
+def _check_rank_imbalance(
+    runner: MegaMoeRunner, megamoe: Any, y: torch.Tensor, packed_weights: Any,
+    sym_buf: Any, clamp: float, tactic: MoeTactic, inputs: Tuple[Any, ...],
+    hb_path: Optional[Path], heartbeat: Dict[str, Any],
+) -> bool:
+    """Check finite outputs across all ranks, including an empty last rank."""
+    import torch
+    import torch.distributed as dist
+
+    _write_heartbeat(hb_path, dict(heartbeat, stage="rank_imbalance", start_ts=time.time()))
+    n = int(inputs[0].shape[0])
+    runner.preprocess(megamoe, *inputs, sym_buf, n)
+    torch.cuda.synchronize()
+    dist.barrier()
+    runner.launch(megamoe, y[:n], packed_weights, sym_buf, clamp, tactic)
+    finite = torch.isfinite(y[:n]).all().int()
+    dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+    passed = bool(finite.item())
+    if hb_path is not None:
+        hb_path.unlink(missing_ok=True)
+    return passed
 
 
 def _time_candidate_hip_graph(
@@ -434,8 +495,40 @@ def _canonical_launch_json(launch_dict: Dict[str, Any]) -> str:
     return json.dumps(launch_dict, sort_keys=True, separators=(",", ":"))
 
 
+def _aligned_capacity(tokens: List[int], requested: Optional[int]) -> int:
+    if not tokens or min(tokens) <= 0:
+        raise ValueError("Provide positive token counts for offline tuning")
+    capacity = max(tokens) if requested is None else requested
+    aligned = ((capacity + 63) // 64) * 64
+    if max(tokens) > aligned:
+        raise ValueError(f"T={max(tokens)} exceeds aligned capacity={aligned}")
+    return aligned
+
+
+def _prefill_context(sym_buf: Any, capacity: int) -> Dict[str, Any]:
+    bucket = sym_buf._wfp4a8_bucket
+    dispatcher = sym_buf.dispatcher
+    if sym_buf.num_max_tokens_per_rank != capacity or not bucket or dispatcher is None:
+        raise RuntimeError(f"No FP8 prefill contract for capacity={capacity}, input_bucket={bucket}")
+    if dispatcher.contract.buffer_layout != WFP4A8_PREFILL or not dispatcher.valid_metas:
+        raise RuntimeError(f"No prefill kernels for capacity={capacity}, input_bucket={bucket}")
+    for kid, meta in dispatcher.valid_metas.items():
+        if meta["input_bucket"] != bucket or not meta["fp8_return"]:
+            raise RuntimeError(f"Incompatible prefill kernel {kid} for input_bucket={bucket}")
+    return dict(capacity=capacity, input_bucket=bucket, return_format="fp8", l1_ngroup=1)
+
+
+def _normalize_launch(cfg: Dict[str, int], defaults: Dict[str, int]) -> Dict[str, int]:
+    """Drop default axes without losing explicit E/P zeros or half a pair."""
+    result = {key: v for key, v in cfg.items() if v != defaults.get(key)}
+    pair = ("prepull_experts", "pull_ctas")
+    if any(key in result for key in pair):
+        result.update({key: cfg[key] for key in pair if key in cfg})
+    return result
+
+
 def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Namespace) -> None:
-    runner = create_runner(args.quant_mode)
+    runner = create_runner(args.quant_mode, args.buffer_layout)
 
     import torch
     import torch.distributed as dist
@@ -454,7 +547,10 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
         torch.cuda.set_device(local_rank)
 
     try:
-        assert_no_tactic_env_overrides(args.quant_mode)
+        assert_no_tactic_env_overrides(args.quant_mode, args.buffer_layout)
+        prefill = args.buffer_layout == WFP4A8_PREFILL
+        if prefill:
+            os.environ["W4A8_L1_NGROUP"] = "1"
         cmeta = runner.contract_meta(args.transport)
         min_cos_sim = args.min_cos_sim if args.min_cos_sim > 0 else runner.default_min_cos_sim
         max_rel_l2 = args.max_rel_l2 if args.max_rel_l2 > 0 else getattr(runner, "default_max_rel_l2", None)
@@ -466,11 +562,28 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
         topk = args.num_topk
         epr = E // world_size
         tokens_list = [int(x) for x in args.tokens.split(",") if x.strip()]
-        cap = max(64, max(tokens_list))
+        cap = _aligned_capacity(tokens_list, args.capacity) if prefill else max(64, max(tokens_list))
         clamp = 10.0
 
         csv_path = Path(args.output_csv)
         hb_path = Path(args.heartbeat_file) if args.heartbeat_file else None
+        # Pre-allocate reusable 256MB L2 flush buffer once per rank (zero hipMalloc during timing).
+        l2_flush_buf = (
+            torch.empty(64 * 1024 * 1024, dtype=torch.int32, device="cuda")
+            if args.cache_mode == "cold"
+            else None
+        )
+
+        # L3: Resident SymmBuffer + packed weights reused across all token buckets.
+        sym_buf = runner.build_symm_buffer(
+            megamoe, dist.group.WORLD, E, cap, topk, H, IH, args.transport
+        )
+        dispatcher = sym_buf.dispatcher
+        if prefill:
+            cmeta.update(_prefill_context(sym_buf, cap))
+        if dispatcher is None:
+            raise RuntimeError(f"SymmBuffer.dispatcher not initialized for {args.quant_mode}")
+
         resume_ctx = {
             "arch": arch,
             "num_cus": num_cus,
@@ -486,20 +599,6 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             "num_cus": num_cus,
             **cmeta,
         }
-
-        # Pre-allocate reusable 256MB L2 flush buffer once per rank (zero hipMalloc during timing).
-        l2_flush_buf = (
-            torch.empty(64 * 1024 * 1024, dtype=torch.int32, device="cuda")
-            if args.cache_mode == "cold"
-            else None
-        )
-
-        # L3: Resident SymmBuffer + packed weights reused across all token buckets.
-        sym_buf = runner.build_symm_buffer(
-            megamoe, dist.group.WORLD, E, cap, topk, H, IH, args.transport
-        )
-        dispatcher = sym_buf.dispatcher
-        assert dispatcher is not None, f"SymmBuffer.dispatcher not initialized for {args.quant_mode}"
 
         compiled_spec_hashes = sorted(
             int(m.get("spec_hash", 0)) for m in dispatcher.valid_metas.values()
@@ -520,15 +619,22 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             "min_cos_sim": round(float(min_cos_sim), 6),
             "max_rel_l2": round(float(max_rel_l2), 6) if max_rel_l2 is not None else None,
             "gemm_only": bool(args.gemm_only),
-            "compiled_spec_hashes": compiled_spec_hashes,
             "tactic_env_clean": True,
         }
+        if prefill:
+            run_meta["check_rank_imbalance"] = bool(args.check_rank_imbalance)
+            case_meta = dict(resume_ctx, compiled_spec_hashes=compiled_spec_hashes)
+        else:
+            case_meta = None
+            run_meta["compiled_spec_hashes"] = compiled_spec_hashes
         _validate_or_write_run_meta(
             csv_path=csv_path,
             run_meta=run_meta,
             resume=bool(args.resume),
             force_resume=bool(args.force_resume),
             rank=rank,
+            case_name=args.case_name if prefill else None,
+            case_meta=case_meta,
         )
         dist.barrier()
 
@@ -542,9 +648,12 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
         cand_ids = sorted(dispatcher.valid_metas.keys())
         hw_attrs: Dict[str, Dict[str, int]] = {}
         active_cands: List[str] = []
+        query_kwargs = {"capacity": cap} if prefill else {}
         for kid in cand_ids:
             meta = dispatcher.valid_metas[kid]
-            attr = _C.query_mega_moe_kernel_hw_attrs(int(meta["handle"]), num_cus, 16, epr)
+            attr = _C.query_mega_moe_kernel_hw_attrs(
+                int(meta["handle"]), num_cus, tokens_list[0] if prefill else 16, epr, **query_kwargs
+            )
             hw_attrs[kid] = {
                 "num_regs": int(attr.get("num_regs", 0)),
                 "spill_bytes": int(attr.get("spill_bytes", 0)),
@@ -552,17 +661,21 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                 "resolved_grid": int(attr.get("resolved_grid", 0)),
                 "resolved_ndisp": int(attr.get("resolved_ndisp", 0)),
             }
-            # A persistent grid with global barriers must fit concurrently, even with --no-prune.
+            # BM64 dispatch does not need all grid CTAs to reside concurrently.
+            # A persistent decode grid with global barriers must fit concurrently, even with --no-prune.
+            required_occ = 1 if prefill else int(meta["ctas_per_cu"])
             occ = hw_attrs[kid]["max_occ_per_cu"]
-            if occ < int(meta["ctas_per_cu"]):
+            if occ < required_occ and (prefill or occ > 0):
                 print(
                     f"[rank {rank} residency] skip {kid}: max_occ_per_cu={occ} "
-                    f"< ctas_per_cu={meta['ctas_per_cu']}",
+                    f"< required occupancy={required_occ}",
                     flush=True,
                 )
                 continue
             active_cands.append(kid)
 
+        if prefill and not active_cands:
+            raise RuntimeError(f"No resident prefill kernel for capacity={cap}")
         if not args.no_prune:
             active_cands, spill_pruned = _prune_by_spill_bytes(active_cands, dispatcher.valid_metas, hw_attrs, 128)
             if rank == 0:
@@ -585,7 +698,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             print(
                 f"[mega_tune] case={args.case_name} mode={args.quant_mode} cache={args.cache_mode} "
                 f"arch={arch} cus={num_cus} E={E} EP={world_size} TK={topk} H={H} IH={IH} "
-                f"candidates={len(active_cands)} (+1 __cpp_heuristic__)",
+                f"capacity={cap} layout={args.buffer_layout} candidates={len(active_cands)} (+1 __cpp_heuristic__)",
                 flush=True,
             )
 
@@ -626,6 +739,31 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             x_bal, idx_bal, wt_bal = _make_routing_inputs(T, H, E, topk, rank, "balanced", 10000)
             x_skw, idx_skw, wt_skw = _make_routing_inputs(T, H, E, topk, rank, "skew_hot_expert", 20000)
             y = torch.empty((T, H), device="cuda", dtype=torch.bfloat16)
+
+            # Check each Prefill candidate before recording OK. The skew
+            # and hysteresis gates can pick a different winner at aggregation.
+            imbalance_inputs = None
+
+            def _imbalance_ok(kid: str, ljson: str, tactic: MoeTactic) -> bool:
+                nonlocal imbalance_inputs
+                if not args.check_rank_imbalance or world_size <= 1 or kid == CPP_HEURISTIC_ID:
+                    return True
+                if imbalance_inputs is None:
+                    imbalance_inputs = _make_routing_inputs(
+                        T, H, E, topk, rank, "skew_rank_imbalance", 30000, world_size=world_size
+                    )
+                point = dict(resume_ctx, case_name=args.case_name, tokens=T, kernel_id=kid, launch_json=ljson)
+                passed = _check_rank_imbalance(
+                    runner, megamoe, y, packed_weights, sym_buf, clamp, tactic, imbalance_inputs,
+                    hb_path if rank == 0 else None, point,
+                )
+                if not passed and rank == 0:
+                    _append_csv_row(csv_path, dict(
+                        point, expected_tokens_per_expert=expected_tpe, stage=1 if ljson == "{}" else 2,
+                        status="INVALID_IMBALANCE",
+                    ))
+                    print(f"  [T={T}] {kid} {ljson}: INVALID_IMBALANCE", flush=True)
+                return passed
 
             # Resume must not reintroduce a kernel excluded by another rank.
             stage1_scores = {k: v for k, v in cached_stage1.get((args.case_name, T), {}).items()
@@ -776,8 +914,10 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                         med_bal = statistics.median(bal_samples[kid])
                         med_skw = statistics.median(skw_samples[kid])
                         score = 0.6 * med_bal + 0.4 * med_skw
-                        stage1_scores[kid] = score
                         completed.add((args.case_name, T, kid, "{}"))
+                        if prefill and not _imbalance_ok(kid, "{}", cand.tactic):
+                            continue
+                        stage1_scores[kid] = score
                         if rank == 0:
                             _append_csv_row(csv_path, {
                                 "case_name": args.case_name,
@@ -822,7 +962,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                 )
                 for base_score, kid in ranked_compiled[: args.stage2_topk]:
                     handle = int(dispatcher.valid_metas[kid]["handle"])
-                    axes = _C.suggest_mega_moe_launch_axes(handle, num_cus, T, epr)
+                    axes = _C.suggest_mega_moe_launch_axes(handle, num_cus, T, epr, **query_kwargs)
                     if not axes:
                         continue
 
@@ -830,25 +970,27 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                     anchor_score = base_score
                     # Track Stage 1 default point so coordinate descent skips redundant re-timing
                     # while never filtering out newly added runtime launch axes.
-                    stage1_defaults: Dict[str, Any] = {
-                        "num_dispatch_ctas": hw_attrs[kid].get("resolved_ndisp", 0),
-                        "grid_size": hw_attrs[kid].get("resolved_grid", 0),
-                        "overlap_threshold": 512,
-                        "pull_blocks": 48,
-                    }
-
-                    def _normalize_launch(cfg: Dict[str, Any]) -> Dict[str, Any]:
-                        return {
-                            k: v for k, v in cfg.items()
-                            if not (k in stage1_defaults and v == stage1_defaults[k])
+                    if prefill:
+                        defaults = _C.query_mega_moe_kernel_hw_attrs(handle, num_cus, T, epr, capacity=cap)
+                        stage1_defaults = {
+                            "num_dispatch_ctas": defaults["resolved_ndisp"],
+                            "prepull_experts": defaults["resolved_prepull_experts"],
+                            "pull_ctas": defaults["resolved_pull_ctas"],
+                        }
+                    else:
+                        stage1_defaults = {
+                            "num_dispatch_ctas": hw_attrs[kid]["resolved_ndisp"],
+                            "grid_size": hw_attrs[kid]["resolved_grid"],
+                            "overlap_threshold": 512,
+                            "pull_blocks": 48,
                         }
 
                     for axis in axes:
                         best_axis_launch = dict(anchor_launch)
                         best_axis_score = anchor_score
-                        norm_anchor = _normalize_launch(anchor_launch)
+                        norm_anchor = _normalize_launch(anchor_launch, stage1_defaults)
                         for cand_patch in axis["candidates"]:
-                            trial = _normalize_launch({**anchor_launch, **cand_patch})
+                            trial = _normalize_launch({**anchor_launch, **cand_patch}, stage1_defaults)
                             # Skip if trial resolves to the same effective point as current anchor
                             if trial == norm_anchor:
                                 continue
@@ -946,6 +1088,8 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                             med_skw = statistics.median(s2_skw)
                             score = 0.6 * med_bal + 0.4 * med_skw
                             completed.add((args.case_name, T, kid, ljson))
+                            if prefill and not _imbalance_ok(kid, ljson, tactic):
+                                continue
                             stage2_scores[(kid, ljson)] = score
                             if score < best_axis_score:
                                 best_axis_score = score
@@ -999,7 +1143,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                     best_pair = (k, lj)
 
             # Optional empty-rank imbalance sanity check on winning candidate.
-            if args.check_rank_imbalance and best_pair is not None and world_size > 1:
+            if not prefill and args.check_rank_imbalance and best_pair is not None and world_size > 1:
                 win_kid, win_ljson = best_pair
                 x_imb, idx_imb, wt_imb = _make_routing_inputs(
                     T, H, E, topk, rank, "skew_rank_imbalance", 30000, world_size=world_size
@@ -1075,6 +1219,8 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="MegaMoE multi-GPU offline benchmark worker")
     p.add_argument("--case-name", required=True)
     p.add_argument("--quant-mode", required=True)
+    p.add_argument("--buffer-layout", default="decode_phased")
+    p.add_argument("--capacity", type=int, help="SymmBuffer capacity (defaults to largest T, rounded up to 64)")
     p.add_argument("--num-experts", type=int, required=True)
     p.add_argument("--num-ranks", type=int, required=True)
     p.add_argument("--num-topk", type=int, required=True)
@@ -1090,7 +1236,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gemm-only", action="store_true")
     p.add_argument("--no-prune", action="store_true", help=NO_PRUNE_HELP)
     p.add_argument("--adaptive-anchors", action="store_true", help="L2 sparse log-anchor + binary-search refinement")
-    p.add_argument("--check-rank-imbalance", action="store_true", help="Verify winning kernel with empty-rank imbalance")
+    p.add_argument("--check-rank-imbalance", action="store_true", help="Check the winner (each candidate for WFP4A8 Prefill) with an empty last rank")
     p.add_argument("--stage2-topk", type=int, default=2)
     p.add_argument("--warmup", type=int, default=5)
     p.add_argument("--iters", type=int, default=20)
@@ -1103,7 +1249,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    create_runner(args.quant_mode)
+    create_runner(args.quant_mode, args.buffer_layout)
 
     import torch.multiprocessing as mp
 

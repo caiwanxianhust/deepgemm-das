@@ -34,6 +34,7 @@ struct MegaMoeTensorArgs {
     int32_t       num_ranks               = 0;
     int32_t       num_tokens              = 0;
     int32_t       num_max_tokens_per_rank = 0;
+    int32_t       input_bucket            = 0;        // Layout used by WFP4A8 preprocess
     int64_t       tokens_all_ranks        = -1;       // -1 = unknown global sum
 
     float         activation_clamp        = 0.0f;
@@ -57,7 +58,13 @@ struct Wfp4a8DecodeExtraLaunch {
     int32_t pull_blocks        = 0;   // 0 = default (48 pull CTAs)
 };
 
-using ExtraLaunchConfig = std::variant<NoExtraLaunch, W4a8ExtraLaunch, Wfp4a8DecodeExtraLaunch>;
+struct Wfp4a8PrefillExtraLaunch {
+    int32_t prepull_experts = -1;  // -1/-1 uses the heuristic, 0/0 disables overlap
+    int32_t pull_ctas       = -1;
+};
+
+using ExtraLaunchConfig = std::variant<NoExtraLaunch, W4a8ExtraLaunch,
+                                       Wfp4a8DecodeExtraLaunch, Wfp4a8PrefillExtraLaunch>;
 
 // Stage 2 tunable runtime schedule parameters (0 = use route's built-in default heuristic).
 struct LaunchConfig {
@@ -75,6 +82,8 @@ struct HwKernelAttrs {
     int    max_occ_per_cu = 0;
     int    resolved_grid  = 0;  // Actual grid_size used when LaunchConfig is default
     int    resolved_ndisp = 0;  // Actual num_dispatch_ctas used when LaunchConfig is default
+    int    resolved_prepull_experts = -1;
+    int    resolved_pull_ctas       = -1;
 };
 
 // Ordered coordinate-descent axis for Stage 2 runtime tuning.

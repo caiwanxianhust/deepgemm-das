@@ -75,6 +75,14 @@ struct KernelKeyMeta {
         const MegaMoeTensorArgs& args, const LaunchConfig& rt, int num_cus) = nullptr;
     void (*launch)(
         const MegaMoeTensorArgs& args, const LaunchConfig& rt, int num_cus, hipStream_t stream) = nullptr;
+
+    // Prefill buffers with the same input bucket can have different capacities.
+    // Only kernels that need the actual capacity register these callbacks.
+    void (*query_hw_attrs_with_capacity)(
+        int num_cus, int num_tokens, int epr,
+        const LaunchConfig& rt, HwKernelAttrs* out, int capacity) = nullptr;
+    std::vector<LaunchAxis> (*suggest_launch_axes_with_capacity)(
+        int num_cus, int num_tokens, int epr, int capacity) = nullptr;
 };
 
 // Zero-string factory: deterministically derives spec_hash & canonical kernel_id from Tile::kDesc.

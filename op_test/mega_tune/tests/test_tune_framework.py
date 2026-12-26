@@ -30,6 +30,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import warnings
 
@@ -55,10 +56,16 @@ from megamoe_tune.policy import (
 )
 import driver
 from aggregate_configs import aggregate_csv
+from runners import WFP4A8_PREFILL, create_runner
 from worker_bench import (
     CSV_FIELDS,
+    _aligned_capacity,
     _check_imbalance_output,
+    _check_rank_imbalance,
     _common_candidates,
+    _normalize_launch,
+    _prefill_context,
+    assert_no_tactic_env_overrides,
     _load_resume_state,
     _prune_by_spill_bytes,
     _select_log_anchor_indices,
@@ -87,6 +94,25 @@ CONTRACT_WFP4A8 = InitContract(
 ARCH = "gfx938"
 NUM_CUS = 72
 E, EP, TK, H, IH = 384, 8, 6, 5120, 2304
+
+
+def _prefill_id(bucket):
+    return f"wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b{bucket}_fp8"
+
+
+def _prefill_dispatcher(root, cap=1024, bucket=1024):
+    contract = resolve_init_contract("wfp4a8", num_max_tokens_per_rank=cap, decode=False)
+    return MegaMoeDispatcher(
+        contract=contract, arch=ARCH, num_cus=64,
+        num_experts=E, num_ranks=EP, num_topk=TK, hidden=H, intermediate_hidden=IH,
+        num_max_tokens_per_rank=cap, pool_tokens=0, ring_pool_tokens=0, input_bucket=bucket,
+        kernel_metas={
+            _prefill_id(b): dict(handle=i, bm=64, ctas_per_cu=2, input_bucket=b, fp8_return=True)
+            for i, b in enumerate((512, 1024, 8192))
+        },
+        build_launch_config=lambda mode, launch, layout: (mode, launch, layout),
+        config_root=root,
+    )
 
 
 def _mock_metas():
@@ -280,6 +306,212 @@ class TestTuneFramework(unittest.TestCase):
             verify_weight_layout(t, "hipc_n32_tile256_bf8")
             with self.assertRaises(RuntimeError):
                 verify_weight_layout(t, "w6_interleave8")
+
+    def test_prefill_runner_and_reference(self):
+        api = Mock()
+        for layout in ("decode_phased", WFP4A8_PREFILL):
+            runner = create_runner("wfp4a8", layout)
+            runner.build_symm_buffer(api, None, E, 256, TK, H, IH, "ipc")
+            kwargs = api.get_symm_buffer_for_mega_moe.call_args.kwargs
+            self.assertEqual(kwargs["wfp4a8_decode"], layout == "decode_phased")
+        with self.assertRaises(ValueError):
+            create_runner("wfp4a8", "unknown")
+
+        runner = create_runner("wfp4a8", WFP4A8_PREFILL)
+        ref = Mock()
+        with patch.dict(sys.modules, {
+            "op_test.ci_test.test_mega_moe_wfp4a8": SimpleNamespace(reference_wfp4a8_ep=ref),
+        }):
+            runner.compute_reference("x", "idx", "w", (1, 2, 3, 4), 0, EP, E, 10.)
+            ref.assert_called_once_with("x", "idx", "w", 1, 2, 3, 4, 0, EP, E // EP, 10., l1_ngroup=1)
+        with patch.dict(sys.modules, {"deepgemm.mega.tune.dispatcher": sys.modules["megamoe_tune.dispatcher"]}):
+            with patch.dict(os.environ, {"W4A8_NDISP": "24"}):
+                assert_no_tactic_env_overrides("wfp4a8")
+                with self.assertRaisesRegex(RuntimeError, "W4A8_NDISP"):
+                    assert_no_tactic_env_overrides("wfp4a8", WFP4A8_PREFILL)
+
+    def test_prefill_capacity_and_launch(self):
+        self.assertEqual(_aligned_capacity([1], None), 64)
+        self.assertEqual(_aligned_capacity([256], 257), 320)
+        with self.assertRaises(ValueError):
+            _aligned_capacity([321], 257)
+        with tempfile.TemporaryDirectory() as td:
+            disp = _prefill_dispatcher(td)
+            sym = SimpleNamespace(num_max_tokens_per_rank=1024, _wfp4a8_bucket=1024, dispatcher=disp)
+            self.assertEqual(_prefill_context(sym, 1024)["input_bucket"], 1024)
+            with self.assertRaises(RuntimeError):
+                _prefill_context(sym, 512)
+            kid = _prefill_id(1024)
+            self.assertEqual(list(disp.valid_metas), [kid])
+            for launch in ({"num_dispatch_ctas": 240}, {"prepull_experts": 48, "pull_ctas": 128},
+                           {"prepull_experts": 0, "pull_ctas": 0}):
+                self.assertEqual(disp.make_tactic(kid, launch).launch_config, ("wfp4a8", launch, WFP4A8_PREFILL))
+            for launch in ({"num_dispatch_ctas": 241}, {"prepull_experts": 1},
+                           {"prepull_experts": 0, "pull_ctas": 1}, {"prepull_experts": 49, "pull_ctas": 1},
+                           {"prepull_experts": 1, "pull_ctas": 129}, {"pull_blocks": 1}, {"grid_size": 129}):
+                with self.assertRaises(ValueError):
+                    disp.make_tactic(kid, launch)
+        defaults = dict(num_dispatch_ctas=13, prepull_experts=1, pull_ctas=12)
+        self.assertEqual(_normalize_launch(defaults, defaults), {})
+        for e, p in ((0, 0), (1, 14), (2, 12)):
+            pair = dict(prepull_experts=e, pull_ctas=p)
+            self.assertEqual(_normalize_launch(dict(pair, num_dispatch_ctas=13), defaults), pair)
+
+    def test_prefill_exact_capacity_tables(self):
+        rows = []
+        launch = dict(num_dispatch_ctas=4, prepull_experts=0, pull_ctas=0)
+        for cap, bucket in ((256, 512), (1024, 1024), (8192, 8192)):
+            ctx = dict(num_cus=64, capacity=cap, input_bucket=bucket, buffer_layout=WFP4A8_PREFILL,
+                       return_format="fp8", l1_ngroup=1)
+            rows.append(_make_row(256, "__cpp_heuristic__", 1., **ctx))
+            rows.append(_make_row(256, _prefill_id(bucket), .9, launch_json=json.dumps(launch), **ctx))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            csv_path = root / "raw.csv"
+            _write_csv(csv_path, rows)
+            paths = aggregate_csv(csv_path, root)
+            self.assertEqual(len(paths), 3)
+            for cap, bucket in ((256, 512), (1024, 1024), (8192, 8192)):
+                disp = _prefill_dispatcher(root, cap, bucket)
+                self.assertEqual(disp.select(256).kernel_id, _prefill_id(bucket))
+                self.assertEqual(disp.select(256).launch, launch)
+                for t in (0, 255, 257):
+                    self.assertEqual(disp.select(t, tokens_all_ranks=256 * EP).kernel_handle, -1)
+            self.assertEqual(_prefill_dispatcher(root, 2048, 1024).select(256).kernel_handle, -1)
+            self.assertEqual(_prefill_dispatcher(root, 1024, 512).select(256).kernel_handle, -1)
+            path = next(p for p in paths if "_CAP1024_CU64" in p.name)
+            doc = json.loads(path.read_text())
+            self.assertEqual(doc["schema_version"], 2)
+            self.assertEqual(doc["meta"]["bucket_key"], "tokens_per_rank")
+            self.assertEqual(list(doc["buckets"]), ["256"])
+            self.assertTrue(_cg_mod.collect_whitelist_entries(root, extra_fallback_ids=()))
+            entry = doc["buckets"]["256"]
+            external = root / "external.json"
+            with patch.dict(os.environ, DG_MEGA_CONFIG=str(external)):
+                for malformed in (
+                    dict(doc, schema_version=3),
+                    {k: v for k, v in doc.items() if k != "schema_version"},
+                    dict(doc, buckets={k: entry for k in ("0", "0256", "２５６")}),
+                ):
+                    external.write_text(json.dumps(malformed))
+                    self.assertFalse(_prefill_dispatcher(root).loaded_table_paths)
+            with patch.dict(os.environ, DG_MEGA_CONFIG="/tmp/" + "a" * 4096), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                self.assertEqual(_prefill_dispatcher(root).select(256).kernel_handle, -1)
+            entry["fallbacks"] = [dict(entry)]
+            entry["launch"] = {"prepull_experts": 1}
+            path.write_text(json.dumps(doc))
+            self.assertEqual(_prefill_dispatcher(root).select(256).source, "exact_fb1")
+            doc["meta"]["num_cus"] = 72
+            path.write_text(json.dumps(doc))
+            self.assertEqual(_prefill_dispatcher(root).select(256).kernel_handle, -1)
+            _write_csv(csv_path, rows + [dict(rows[-1], input_bucket=512)])
+            with self.assertRaisesRegex(ValueError, "Conflicting input buckets"):
+                aggregate_csv(csv_path, root)
+
+    def test_prefill_driver_worker_cases(self):
+        import driver
+        import worker_bench
+        if driver.yaml is None:
+            self.skipTest("PyYAML unavailable")
+        cases = Path(driver.__file__).parent / "cases" / "wfp4a8_prefill_cases.yml"
+        cfg = driver._load_cases_file(cases)
+        with patch.object(sys, "argv", ["driver.py", "--cases", str(cases)]):
+            args = driver.parse_args()
+        caps = [256, 512, 1024, 2048, 4096, 8192]
+        self.assertEqual([c["capacity"] for c in cfg["cases"]], caps)
+        with tempfile.TemporaryDirectory() as td, patch("driver.subprocess.Popen") as spawn, patch("builtins.print"):
+            spawn.return_value.poll.return_value = 0
+            for case in cfg["cases"]:
+                driver._run_case_with_watchdog(case, cfg, Path(td) / "raw.csv", Path(td) / "heartbeat.json", args)
+                with patch.object(sys, "argv", spawn.call_args.args[0][1:]):
+                    worker = worker_bench.parse_args()
+                self.assertEqual(worker.buffer_layout, WFP4A8_PREFILL)
+                self.assertEqual(worker.capacity, case["capacity"])
+                tokens = [int(t) for t in worker.tokens.split(",")]
+                self.assertEqual(tokens, caps if worker.capacity == 8192 else [worker.capacity])
+                self.assertEqual((worker.num_experts, worker.num_ranks, worker.num_topk, worker.hidden,
+                                  worker.intermediate_hidden), (E, EP, TK, H, IH))
+
+    def test_prefill_resume_and_timeout(self):
+        from driver import _append_hang_row
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "raw.csv"
+            common = dict(buffer_layout=WFP4A8_PREFILL, extension_sha256="1234")
+            small = dict(capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1)
+            large = dict(small, capacity=8192, input_bucket=8192)
+            _validate_or_write_run_meta(path, common, False, False, 0, "small", small)
+            case = dict(name="small", num_experts=E, num_topk=TK, num_ranks=EP, hidden=H, intermediate_hidden=IH)
+            hb = dict(small, tokens=256, kernel_id=_prefill_id(512), arch=ARCH, num_cus=64)
+            _append_hang_row(path, case, dict(common, quant_mode="wfp4a8"), hb)
+            _validate_or_write_run_meta(path, common, False, False, 0, "large", large)
+            _validate_or_write_run_meta(path, common, True, False, 0, "small", small)
+            with self.assertRaisesRegex(RuntimeError, "prefill contract"):
+                _validate_or_write_run_meta(path, common, True, False, 0, "small", large)
+            self.assertEqual(len(_load_resume_state(path, small)[0]), 1)
+            self.assertEqual(len(_load_resume_state(path, large)[0]), 0)
+            with self.assertRaisesRegex(RuntimeError, "CSV header"):
+                _validate_or_write_run_meta(path, dict(common, buffer_layout="decode_phased"), True, True, 0)
+            with self.assertRaisesRegex(RuntimeError, "check_rank_imbalance"):
+                _validate_or_write_run_meta(path, dict(common, check_rank_imbalance=True), True, False, 0)
+
+    def test_imbalance_heartbeat_and_global_verdict(self):
+        torch = Mock()
+        finite = torch.isfinite.return_value.all.return_value.int.return_value
+        finite.item.return_value = 1
+        # An empty rank must still participate and reject a bad peer's result.
+        def reduce_finite(value, op):
+            self.assertIs(op, torch.distributed.ReduceOp.MIN)
+            value.item.return_value = 0
+
+        torch.distributed.all_reduce.side_effect = reduce_finite
+        runner = Mock()
+        point = dict(case_name="small", kernel_id=_prefill_id(512), tokens=256,
+                     launch_json='{"num_dispatch_ctas":4}', capacity=256, input_bucket=512)
+        with tempfile.TemporaryDirectory() as td, patch.dict(sys.modules, {
+            "torch": torch, "torch.distributed": torch.distributed,
+        }):
+            path = Path(td) / "heartbeat.json"
+            path.write_text('{"kernel_id": "previous_candidate"}')
+
+            def check_identity(*args):
+                active = json.loads(path.read_text())
+                self.assertEqual(active["stage"], "rank_imbalance")
+                for k, v in point.items():
+                    self.assertEqual(active[k], v)
+                self.assertEqual(args[1], [])
+
+            runner.launch.side_effect = check_identity
+            passed = _check_rank_imbalance(
+                runner, Mock(), [1], Mock(), Mock(), 10., Mock(),
+                (SimpleNamespace(shape=(0, H)), [], []), path, point,
+            )
+            self.assertFalse(passed)
+            runner.launch.assert_called_once()
+            self.assertFalse(path.exists())
+
+    def test_failed_recheck_excludes_stale_candidate(self):
+        from driver import _append_hang_row
+
+        ctx = dict(buffer_layout=WFP4A8_PREFILL, num_cus=64, capacity=1024,
+                   input_bucket=1024, return_format="fp8", l1_ngroup=1)
+        case = dict(name="test_case", num_experts=E, num_topk=TK, num_ranks=EP, hidden=H, intermediate_hidden=IH)
+        kid = _prefill_id(1024)
+        launch = '{"num_dispatch_ctas":8}'
+        baseline = _make_row(256, "__cpp_heuristic__", 1., **ctx)
+        default = _make_row(256, kid, .9, **ctx)
+        tuned = _make_row(256, kid, .8, stage=2, launch_json=launch, **ctx)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "raw.csv"
+            _write_csv(path, [baseline, default, tuned, dict(default, status="INVALID_IMBALANCE")])
+            _append_hang_row(path, case, dict(ctx, quant_mode="wfp4a8"), dict(tuned, stage="rank_imbalance"))
+            done, s1, s2 = _load_resume_state(path, ctx)
+            self.assertEqual(len(done), 3)
+            self.assertEqual(s1["test_case", 256], {"__cpp_heuristic__": 1.})
+            self.assertFalse(s2.get(("test_case", 256)))
+            aggregate_csv(path, root)
+            self.assertEqual(_prefill_dispatcher(root).select(256).source, "exact_cpp_fallback")
 
     def test_regression_gate_fallbacks_and_init_policy_gen(self):
         metas = _mock_metas()
@@ -617,6 +849,18 @@ class TestTuneFramework(unittest.TestCase):
                 self.assertTrue(kid.startswith("wfp4a8_decode."))
                 self.assertEqual(meta["scale_mode"], "channelwise_fp32")
                 self.assertEqual(meta["spec_hash"], _cg_mod.hash_kernel_id(kid))
+            prefill = _C.list_mega_moe_kernels(
+                "fp8_e4m3", "fp4_e2m1_packed", "hipc_n32_tile256_bf8", WFP4A8_PREFILL,
+                TK, H, IH, E // EP, EP, NUM_CUS,
+            )
+            for bucket in (512, 1024, 8192):
+                kid = _prefill_id(bucket)
+                self.assertEqual(prefill[kid]["input_bucket"], bucket)
+                self.assertTrue(prefill[kid]["fp8_return"])
+                self.assertEqual(prefill[kid]["spec_hash"], _cg_mod.hash_kernel_id(kid))
+            _C.build_mega_moe_launch_config("wfp4a8", dict(prepull_experts=0, pull_ctas=0), WFP4A8_PREFILL)
+            with self.assertRaises(RuntimeError):
+                _C.build_mega_moe_launch_config("wfp4a8", dict(prepull_experts=3), WFP4A8_PREFILL)
         for kid in _mock_metas():
             desc = _C.parse_mega_moe_kernel_id(kid)
             self.assertEqual(desc["canonical_id"], kid)

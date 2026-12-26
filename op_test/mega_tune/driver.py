@@ -13,7 +13,6 @@ Features:
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import os
@@ -33,7 +32,13 @@ except ImportError:
 
 from aggregate_configs import aggregate_csv
 from runners import create_runner
-from worker_bench import CSV_FIELDS, NO_PRUNE_HELP, assert_no_tactic_env_overrides
+from worker_bench import (
+    CSV_FIELDS,
+    NO_PRUNE_HELP,
+    PREFILL_FIELDS,
+    _append_csv_row,
+    assert_no_tactic_env_overrides,
+)
 
 
 def _load_cases_file(path: Path) -> Dict[str, Any]:
@@ -114,14 +119,12 @@ def _check_gpus_idle(num_ranks: int, wait_idle: bool, max_util: float = 5.0) -> 
 
 
 def _append_hang_row(csv_path: Path, case: Dict[str, Any], cfg: Dict[str, Any], hb: Dict[str, Any]) -> None:
-    write_header = not csv_path.is_file() or csv_path.stat().st_size == 0
     T = int(hb.get("tokens", 0))
     E = int(case["num_experts"])
     EP = int(case["num_ranks"])
     TK = int(case["num_topk"])
     epe = round(float(T * EP * TK) / float(E), 6) if E > 0 else 0.0
-    row = {k: "" for k in CSV_FIELDS}
-    row.update({
+    _append_csv_row(csv_path, {
         "case_name": case["name"],
         "arch": hb.get("arch", ""),
         "num_cus": hb.get("num_cus", ""),
@@ -129,6 +132,7 @@ def _append_hang_row(csv_path: Path, case: Dict[str, Any], cfg: Dict[str, Any], 
         "transport": hb.get("transport", cfg.get("transport", "ipc")),
         "weight_layout": hb.get("weight_layout", cfg.get("weight_layout", "")),
         "buffer_layout": hb.get("buffer_layout", cfg.get("buffer_layout", "")),
+        **{key: hb[key] for key in PREFILL_FIELDS if key in hb},
         "num_experts": E,
         "num_ranks": EP,
         "num_topk": TK,
@@ -141,12 +145,6 @@ def _append_hang_row(csv_path: Path, case: Dict[str, Any], cfg: Dict[str, Any], 
         "stage": hb.get("stage", ""),
         "status": "TIMEOUT_HANG",
     })
-    with csv_path.open("a", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        if write_header:
-            w.writeheader()
-        w.writerow(row)
-        f.flush()
 
 
 def _read_heartbeat(path: Path, case_name: str) -> Optional[Dict[str, Any]]:
@@ -213,6 +211,7 @@ def _run_case_with_watchdog(
             str(worker_py),
             "--case-name", str(case["name"]),
             "--quant-mode", str(cfg["quant_mode"]),
+            "--buffer-layout", str(cfg.get("buffer_layout", "decode_phased")),
             "--num-experts", str(case["num_experts"]),
             "--num-ranks", str(case["num_ranks"]),
             "--num-topk", str(case["num_topk"]),
@@ -228,6 +227,8 @@ def _run_case_with_watchdog(
             "--repeats", str(args.repeats),
             "--port", str(args.base_port + attempt),
         ]
+        if "capacity" in case:
+            cmd.extend(["--capacity", str(case["capacity"])])
         if args.resume or attempt > 0:
             cmd.append("--resume")
         if args.force_resume:
@@ -298,8 +299,9 @@ def main() -> None:
     hb_path = out_dir / "heartbeat.json"
 
     if not args.emit_only:
-        create_runner(str(cfg["quant_mode"]))
-        assert_no_tactic_env_overrides(str(cfg["quant_mode"]))
+        layout = cfg.get("buffer_layout", "decode_phased")
+        create_runner(str(cfg["quant_mode"]), layout)
+        assert_no_tactic_env_overrides(str(cfg["quant_mode"]), layout)
         only_set = {x.strip() for x in args.only_cases.split(",") if x.strip()}
         selected_cases = [
             c for c in cfg["cases"]

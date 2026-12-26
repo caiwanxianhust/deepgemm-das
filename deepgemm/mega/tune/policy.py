@@ -23,6 +23,7 @@ from .dispatcher import InitContract
 WFP4A8_DECODE_WEIGHT_LAYOUT = "hipc_n32_tile256_bf8"
 WFP4A8_DECODE_SCALE_MODE = "channelwise_fp32"
 WFP4A8_DECODE_MAX_TOKENS = 256
+WFP4A8_PREFILL_BUFFER_LAYOUT = "wfp4a8_prefill"
 
 
 def _default_contract(
@@ -46,6 +47,22 @@ def _default_contract(
     raise ValueError(f"Unsupported quant_mode for InitContract: {quant_mode!r}")
 
 
+def _env_override_contract(
+    quant_mode: str,
+    transport: str,
+    num_max_tokens_per_rank: int,
+    decode: Optional[bool] = None,
+) -> Optional[InitContract]:
+    # The caller chooses the phase before resolving a policy. A Prefill
+    # buffer remains Prefill even when its capacity also fits Decode.
+    if quant_mode == "wfp4a8" and decode is False:
+        return InitContract(
+            quant_mode=quant_mode, transport=transport,
+            weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+            buffer_layout=WFP4A8_PREFILL_BUFFER_LAYOUT,
+            scale_mode=WFP4A8_DECODE_SCALE_MODE,
+        )
+    return None
 def _lookup_policy_file(
     config_root: Path,
     arch: str,

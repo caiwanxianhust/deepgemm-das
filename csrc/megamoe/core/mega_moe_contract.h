@@ -71,6 +71,7 @@ enum class BufferLayout : uint8_t {
     DECODE_PHASED   = 2,  // FP8 Decode & WFP4A8 Decode shared phased buffer
     W4A8_LOCAL_TILE = 3,  // W4A8 local tile/park buffer
     W4A8_DECODE_PHASED = 4,  // W4A8 Decode phased buffer with Q256 activation scales
+    WFP4A8_PREFILL = 5,  // BM64 pool, grouped FP8 scales and two Combine slots
 };
 
 inline const char* to_string(DType dt) noexcept {
@@ -113,6 +114,7 @@ inline const char* to_string(BufferLayout bl) noexcept {
         case BufferLayout::UNIFIED_RING:    return "unified_ring";
         case BufferLayout::DECODE_PHASED:   return "decode_phased";
         case BufferLayout::W4A8_LOCAL_TILE: return "w4a8_local_tile";
+        case BufferLayout::WFP4A8_PREFILL: return "wfp4a8_prefill";
         case BufferLayout::W4A8_DECODE_PHASED: return "w4a8_decode_phased";
     }
     return "unknown";
@@ -151,6 +153,7 @@ inline BufferLayout parse_buffer_layout(std::string_view s) {
     if (s == "unified_ring")    return BufferLayout::UNIFIED_RING;
     if (s == "decode_phased")   return BufferLayout::DECODE_PHASED;
     if (s == "w4a8_local_tile") return BufferLayout::W4A8_LOCAL_TILE;
+    if (s == "wfp4a8_prefill") return BufferLayout::WFP4A8_PREFILL;
     if (s == "w4a8_decode_phased") return BufferLayout::W4A8_DECODE_PHASED;
     throw std::invalid_argument("Unknown MegaMoE BufferLayout: " + std::string(s));
 }
@@ -177,6 +180,13 @@ using Wfp4a8DecodeContract = QuantContract<
     WeightLayout::HIPC_N32_TILE256_BF8,
     ScaleMode::CHANNELWISE_FP32,
     BufferLayout::DECODE_PHASED>;
+
+using Wfp4a8PrefillContract = QuantContract<
+    DType::FP8_E4M3,
+    DType::FP4_E2M1_PACKED,
+    WeightLayout::HIPC_N32_TILE256_BF8,
+    ScaleMode::CHANNELWISE_FP32,
+    BufferLayout::WFP4A8_PREFILL>;
 
 namespace wfp4a8 {
 constexpr uint32_t kWfp4a8DecodeMaxRanks = 8;
@@ -215,6 +225,7 @@ enum class ExecSchedule : uint8_t {
     WFP4A8_DECODE = 5,  // Source-driven dispatch and dynamic L1/quant/L2 pipeline
     W4A8_DECODE_PHASED = 6,  // INT8/FAST3 Decode with Q256 L1-to-L2 readiness
     W4A8_DECODE_PDL = 7,  // W4A8 Decode split across dependent launches
+    WFP4A8_PREFILL = 8,  // BM64 dynamic dispatch, Pull and grouped L1/L2
 };
 
 enum class L1TailMode : uint8_t {
@@ -228,6 +239,10 @@ enum ScheduleTrait : uint32_t {
     kTraitPackScatter    = 1u << 0,  // Decode: packed-row scatter ("_ps")
     kTraitFuseCompletion = 1u << 1,  // Decode: fused completion ("_fc")
     kTraitPackFused      = kTraitPackScatter | kTraitFuseCompletion,  // ("_pf")
+    kTraitFp8Return      = 1u << 2,
+    kTraitBucket512      = 1u << 3,
+    kTraitBucket1024     = 1u << 4,
+    kTraitBucket8192     = 1u << 5,
 };
 
 inline const char* to_string(ExecSchedule sched) noexcept {
@@ -237,6 +252,7 @@ inline const char* to_string(ExecSchedule sched) noexcept {
         case ExecSchedule::SPLIT_HT:      return "split_ht";
         case ExecSchedule::W4A8_SMEM:     return "w4a8_smem";
         case ExecSchedule::W4A8_LOCAL:    return "w4a8_local";
+        case ExecSchedule::WFP4A8_PREFILL: return "wfp4a8_prefill";
         case ExecSchedule::WFP4A8_DECODE: return "wfp4a8_decode";
         case ExecSchedule::W4A8_DECODE_PHASED: return "w4a8_decode_phased";
         case ExecSchedule::W4A8_DECODE_PDL: return "w4a8_decode_pdl";
@@ -250,6 +266,7 @@ inline ExecSchedule parse_exec_schedule(std::string_view s) {
     if (s == "split_ht")      return ExecSchedule::SPLIT_HT;
     if (s == "w4a8_smem")     return ExecSchedule::W4A8_SMEM;
     if (s == "w4a8_local")    return ExecSchedule::W4A8_LOCAL;
+    if (s == "wfp4a8_prefill") return ExecSchedule::WFP4A8_PREFILL;
     if (s == "wfp4a8_decode") return ExecSchedule::WFP4A8_DECODE;
     if (s == "w4a8_decode_phased") return ExecSchedule::W4A8_DECODE_PHASED;
     if (s == "w4a8_decode_pdl") return ExecSchedule::W4A8_DECODE_PDL;
@@ -281,6 +298,13 @@ struct KernelDescriptor {
     uint16_t     quant_group   = 0;  // 0 => per-token rowwise; >0 => groupwise cols
     L1TailMode   l1_tail_mode  = L1TailMode::STANDARD;
     uint32_t     traits        = kTraitNone;
+
+    constexpr uint32_t input_bucket() const noexcept {
+        if (traits & kTraitBucket512)  return 512;
+        if (traits & kTraitBucket1024) return 1024;
+        if (traits & kTraitBucket8192) return 8192;
+        return 0;
+    }
 
     constexpr uint8_t canonical_pin_warps() const noexcept {
         return (pin_warps == total_warps) ? 0u : pin_warps;
@@ -382,6 +406,29 @@ struct Wfp4a8DecodeTileSpec : BaseGemmTileSpec<kBM_, 128, kL1BN_, kL2BN_, kTW_, 
         0,
         L1TailMode::STANDARD,
         kTraitNone,
+    };
+    static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
+};
+
+// BM64 is the physical workspace tile. The capacity specialization fixes
+// input order and Combine behavior and must survive ID and AOT round trips.
+template <uint32_t Bucket>
+struct Wfp4a8PrefillTileSpec : BaseGemmTileSpec<64, 64, 512, 512, 8, 2, 2> {
+    static_assert(Bucket == 512 || Bucket == 1024 || Bucket == 8192,
+                  "Unsupported WFP4A8 Prefill input bucket");
+    static constexpr uint32_t kInputBucket = Bucket;
+    static constexpr uint32_t kL1NGroup = 1;
+    static constexpr bool kBf8Weights = true;
+    static constexpr bool kFastFp4Activation = true;
+    static constexpr bool kFp8Return = true;
+    static constexpr uint32_t kTraits = kTraitFp8Return |
+        (Bucket == 512 ? kTraitBucket512 : Bucket == 1024 ? kTraitBucket1024 : kTraitBucket8192);
+    static constexpr KernelDescriptor kDesc{
+        ExecSchedule::WFP4A8_PREFILL,
+        kBM, kBK, kL1BN, kL2BN,
+        kTotalWarps, kTotalWarps, kTotalWarps,
+        kPipeStage, kPipeStage, kCTAsPerCU, 0,
+        256 * kL1NGroup, L1TailMode::STANDARD, kTraits,
     };
     static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
 };

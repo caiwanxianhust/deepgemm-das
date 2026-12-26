@@ -13,6 +13,7 @@ Implements:
       * E{e}_EP{ep}_TK{tk}_H{h}_IH{ih}_CU{cu}.json  (exact topology)
       * TK{tk}_H{h}_IH{ih}_CU{cu}.json              (shape-level mode across EP)
       * DEFAULT_CU{cu}.json                         (layout-wide fallback mode)
+  - WFP4A8 prefill: exact topology and capacity only, indexed by measured local T
   - Markdown summary report with per-bucket speedup vs __cpp_heuristic__
 """
 
@@ -447,15 +448,9 @@ def aggregate_csv(
     git_sha: Optional[str] = None,
 ) -> List[Path]:
     rows_all: List[Dict[str, Any]] = []
-    rows_ok: List[Dict[str, Any]] = []
     with csv_path.open("r", encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             rows_all.append(row)
-            if row.get("status") == "OK" and row.get("score_ms"):
-                rows_ok.append(row)
-
-    if not rows_ok:
-        raise ValueError(f"No valid OK rows found in {csv_path}")
 
     # Inherit provenance (git_sha, extension_sha256) from sidecar .meta.json when present.
     sidecar_meta: Dict[str, Any] = {}
@@ -472,8 +467,14 @@ def aggregate_csv(
     ext_sha256 = str(sidecar_meta.get("extension_sha256") or "")
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    # A prefill SymmBuffer fixes the input order and return format across all
+    # forwards. Never mix capacities or publish contradictory metadata.
+    prefill_buckets: Dict[Tuple[Any, ...], int] = {}
+
     def _row_gkey(r: Dict[str, Any]) -> Tuple[Any, ...]:
-        return (
+        prefill = r["buffer_layout"] == "wfp4a8_prefill"
+        capacity = int(r["capacity"]) if prefill else 0
+        key = (
             r["arch"],
             int(r["num_cus"]),
             r["quant_mode"],
@@ -485,18 +486,42 @@ def aggregate_csv(
             int(r["num_topk"]),
             int(r["hidden"]),
             int(r["intermediate_hidden"]),
+            capacity,
         )
+        if prefill:
+            bucket = int(r["input_bucket"])
+            tokens = int(r["tokens"])
+            expected = round(tokens * int(r["num_ranks"]) * int(r["num_topk"]) / int(r["num_experts"]), 6)
+            if (capacity % 64 or not 0 < tokens <= capacity
+                    or float(r["expected_tokens_per_expert"]) != expected
+                    or bucket not in (512, 1024, 8192)
+                    or r["return_format"] != "fp8" or int(r["l1_ngroup"]) != 1):
+                raise ValueError(f"Invalid WFP4A8 prefill contract for {key}")
+            if prefill_buckets.setdefault(key, bucket) != bucket:
+                raise ValueError(f"Conflicting input buckets for {key}")
+        return key
 
     grouped: Dict[Tuple[Any, ...], Dict[float, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     bucket_tokens_by_group: Dict[Tuple[Any, ...], Dict[float, int]] = defaultdict(dict)
+    # Only Prefill rechecks individual candidates. A failed recheck invalidates
+    # its previous score. Keep all successful measurements for other layouts.
+    rows_ok: List[Dict[str, Any]] = []
+    latest_prefill: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
     # Preserve every attempted bucket (even if all candidates failed) so runtime emits explicit cpp_fallback.
     for r in rows_all:
         if r.get("expected_tokens_per_expert"):
             gk = _row_gkey(r)
             epe_val = float(r["expected_tokens_per_expert"])
             grouped[gk].setdefault(epe_val, [])
+            if r["buffer_layout"] == "wfp4a8_prefill":
+                latest_prefill[gk, epe_val, r["kernel_id"], r["launch_json"]] = r
+            elif r.get("status") == "OK" and r.get("score_ms"):
+                rows_ok.append(r)
             if r.get("tokens"):
                 bucket_tokens_by_group[gk].setdefault(epe_val, int(r["tokens"]))
+    rows_ok.extend(r for r in latest_prefill.values() if r.get("status") == "OK" and r.get("score_ms"))
+    if not rows_ok:
+        raise ValueError(f"No valid OK rows found in {csv_path}")
     for r in rows_ok:
         grouped[_row_gkey(r)][float(r["expected_tokens_per_expert"])].append(r)
 
@@ -506,7 +531,7 @@ def aggregate_csv(
     md_lines: List[str] = ["# MegaMoE Tune Report\n"]
 
     for gkey, epe_map in sorted(grouped.items()):
-        arch, num_cus, qmode, transport, wlayout, blayout, E, EP, TK, H, IH = gkey
+        arch, num_cus, qmode, transport, wlayout, blayout, E, EP, TK, H, IH, capacity = gkey
         buckets, rep_rows = _select_with_hysteresis(
             epe_map,
             min_gain=min_gain,
@@ -518,7 +543,8 @@ def aggregate_csv(
         out_dir = config_root / arch / qmode / transport / wlayout / blayout
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        exact_path = out_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}_CU{num_cus}.json"
+        cap_suffix = f"_CAP{capacity}" if capacity else ""
+        exact_path = out_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}{cap_suffix}_CU{num_cus}.json"
         meta_obj: Dict[str, Any] = {
             "arch": arch,
             "num_cus": num_cus,
@@ -538,6 +564,17 @@ def aggregate_csv(
                 "intermediate_hidden": IH,
             },
         }
+        if capacity:
+            meta_obj.update(
+                **meta_obj["shape"], capacity=capacity, input_bucket=prefill_buckets[gkey],
+                return_format="fp8", l1_ngroup=1, scale_mode="channelwise_fp32",
+                bucket_key="tokens_per_rank",
+            )
+            del meta_obj["empty_rank_policy"]
+            buckets = {
+                str(tokens): buckets[_fmt_bucket_key(epe)]
+                for epe, tokens in sorted(bucket_tokens_by_group[gkey].items())
+            }
         if ext_sha256:
             meta_obj["extension_sha256"] = ext_sha256
         payload = {
@@ -548,10 +585,11 @@ def aggregate_csv(
         exact_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         written_paths.append(exact_path)
 
-        shape_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout, TK, H, IH)].append(buckets)
-        default_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout)].append(buckets)
+        if not capacity:
+            shape_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout, TK, H, IH)].append(buckets)
+            default_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout)].append(buckets)
 
-        md_lines.append(f"## {qmode} `E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}_CU{num_cus}` ({arch}, {transport})\n")
+        md_lines.append(f"## {qmode} `{exact_path.stem}` ({arch}, {transport})\n")
         md_lines.append("| Tokens | Exp Tok/Exp | Selected `kernel_id` | Tuned (us) | C++ Heuristic (us) | Speedup |")
         md_lines.append("| ---: | ---: | :--- | ---: | ---: | ---: |")
         for rr in rep_rows:
@@ -620,7 +658,9 @@ def aggregate_csv(
     )
     policy_contracts_seen: Dict[Tuple[Any, ...], set] = defaultdict(set)
     for r in rows_ok:
-        if r["kernel_id"] == CPP_HEURISTIC_ID:
+        # BM64 prefill is explicitly selected at buffer creation. Its tables
+        # must never change another phase's initialization policy.
+        if r["kernel_id"] == CPP_HEURISTIC_ID or r["buffer_layout"] == "wfp4a8_prefill":
             continue
         pkey = (r["arch"], int(r["num_cus"]), r["quant_mode"], r["transport"])
         skey_str = f"TK{int(r['num_topk'])}_H{int(r['hidden'])}_IH{int(r['intermediate_hidden'])}"

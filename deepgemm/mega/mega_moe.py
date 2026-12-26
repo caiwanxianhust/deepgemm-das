@@ -529,6 +529,119 @@ def w4a8_hang_fix_enabled_for_config(
     )
 
 
+def _validated_transport(mode: str, override: Optional[str]) -> str:
+    _require_mega_support(mode)
+    if not _is_hip_backend():
+        raise RuntimeError("deepgemm.mega is the HIP/HCU MegaMoE package")
+    transport = _peer_memory_mode(override)
+    if transport == _PEER_MEMORY_FABRIC:
+        _require_fabric_support()
+    return transport
+
+
+def _wfp4a8_local_config(shape, transport, decode, rank):
+    """Resolve the local phase, candidate input layout and compiled tactics."""
+    ranks, experts, capacity, topk, hidden, ih = shape
+    env = os.environ.get("DG_MEGA_WFP4A8_DECODE", "").strip()
+    if env not in ("", "0", "1"):
+        raise ValueError(f"DG_MEGA_WFP4A8_DECODE must be 0 or 1, got {env!r}")
+    want_decode = decode is True or (decode is None and env == "1")
+    if want_decode:
+        if os.environ.get("DG_EXPERIMENT_WFP4A8_PACKED8") == "0":
+            raise ValueError("WFP4A8 decode requires BF8 Packed8 weights; unset DG_EXPERIMENT_WFP4A8_PACKED8=0")
+        if not (
+            hasattr(_C, "wfp4a8_decode_mega_moe")
+            and (topk, hidden, ih) == (6, 5120, 2304)
+            and 1 <= ranks <= 8 and experts % ranks == 0
+            and 1 <= experts // ranks <= 128
+            and 0 < capacity <= WFP4A8_DECODE_MAX_TOKENS
+        ):
+            raise ValueError(
+                "WFP4A8 decode explicitly requested but unsupported for "
+                f"(ranks={ranks}, experts={experts}, topk={topk}, "
+                f"hidden={hidden}, ih={ih}, cap={capacity})."
+            )
+
+    arch, cus = detect_device_arch_and_cus()
+    use_decode = False
+    bucket = 0
+    if want_decode and arch == "gfx938" and cus in (64, 72):
+        contract = resolve_init_contract(
+            quant_mode="wfp4a8", transport=transport, arch=arch, num_cus=cus,
+            num_topk=topk, hidden=hidden, intermediate_hidden=ih, num_max_tokens_per_rank=capacity,
+        )
+        use_decode = (contract.weight_layout, contract.buffer_layout, contract.scale_mode) == (
+            WFP4A8_DECODE_WEIGHT_LAYOUT, "decode_phased", WFP4A8_DECODE_SCALE_MODE,
+        )
+    if not use_decode:
+        if not hasattr(_C, "wfp4a8_prefill_bucket") or not hasattr(_C, "wfp4a8_mega_moe"):
+            raise RuntimeError("WFP4A8 MegaMoE requires a current extension with DG_MEGA_BUILD_WFP4A8=1.")
+        if (hidden, ih) not in ((5120, 2304), (6144, 2048)):
+            raise ValueError(
+                "WFP4A8 MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
+                f"and (hidden=6144, intermediate_hidden=2048), got {hidden}/{ih}"
+            )
+        bucket = _C.wfp4a8_prefill_bucket(*shape)
+        if not bucket:
+            if os.environ.get("DG_MEGA_TACTIC", "").strip():
+                raise ValueError("DG_MEGA_TACTIC conflicts with the WFP4A8 BM64 fallback or legacy launch overrides")
+            return False, 0, None
+        contract = resolve_init_contract(
+            quant_mode="wfp4a8", transport=transport, num_max_tokens_per_rank=capacity, decode=False,
+        )
+
+    metas = _C.list_mega_moe_kernels(
+        "fp8_e4m3", "fp4_e2m1_packed", contract.weight_layout, contract.buffer_layout,
+        topk, hidden, ih, experts // ranks, ranks, cus,
+    )
+    dispatcher = MegaMoeDispatcher(
+        arch=arch, num_cus=cus, contract=contract, num_experts=experts,
+        num_ranks=ranks, num_topk=topk, hidden=hidden, intermediate_hidden=ih,
+        num_max_tokens_per_rank=capacity, pool_tokens=0, ring_pool_tokens=0,
+        kernel_metas=metas, build_launch_config=_C.build_mega_moe_launch_config,
+        rank_idx=rank, input_bucket=bucket,
+    )
+    return use_decode, bucket, dispatcher
+
+
+def _init_wfp4a8_buffer(group, shape, transport, decode):
+    # Both phases participate before exchanging handles. Propagate invalid local
+    # requests so no peer enters buffer allocation alone.
+    error = None
+    dispatcher = sizes = None
+    try:
+        transport = _validated_transport("wfp4a8", transport)
+        is_decode, bucket, dispatcher = _wfp4a8_local_config(shape, transport, decode, group.rank())
+        # Sizing also validates local launch overrides such as W4A8_GRID.
+        get_size = (
+            _C.get_symm_buffer_size_for_wfp4a8_decode if is_decode
+            else _C.get_symm_buffer_size_for_wfp4a8_mega_moe
+        )
+        sizes = get_size(*shape)
+        forced = dispatcher is not None and dispatcher.has_env_override
+    except Exception as exc:
+        # Exchange only the message, never a native exception or local handles.
+        error = (isinstance(exc, ValueError), str(exc))
+        transport, is_decode, bucket, forced = None, False, 0, False
+    signature = (shape, transport, is_decode)
+    peers = [None] * group.size()
+    dist.all_gather_object(peers, (signature, bucket, forced, error), group)
+    for rank, (_, _, _, failure) in enumerate(peers):
+        if failure:
+            raise (ValueError if failure[0] else RuntimeError)(f"WFP4A8 rank {rank}: {failure[1]}")
+    if any(sig != signature for sig, _, _, _ in peers):
+        raise ValueError("WFP4A8 buffer shapes, transport and phases must match across ranks")
+    # A pinned Prefill tactic rejects HIPC or non-fast-math forwards. Peers
+    # must agree to enforce this restriction, but may tune D/E/P independently.
+    if not is_decode and any(pinned != forced for _, _, pinned, _ in peers):
+        raise ValueError("Set DG_MEGA_TACTIC on all WFP4A8 Prefill ranks or on none")
+    if any(b != bucket for _, b, _, _ in peers):
+        if forced:
+            raise ValueError("DG_MEGA_TACTIC requires the same WFP4A8 input bucket across ranks")
+        bucket, dispatcher = 0, None
+    return transport, is_decode, bucket, dispatcher, sizes
+
+
 class SymmBuffer:
     """Symmetric buffer for MegaMoE (HIP IPC or HIP fabric peer memory).
 
@@ -578,6 +691,20 @@ class SymmBuffer:
         use_fabric = peer_memory_mode == _PEER_MEMORY_FABRIC
         if mode not in ("w8a8", "w4a8", "wfp4a8"):
             raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
+        self.wfp4a8_decode = False
+        self.dispatcher: Optional[MegaMoeDispatcher] = None
+        if mode == "wfp4a8":
+            shape = (group.size(), num_experts, num_max_tokens_per_rank,
+                     num_topk, hidden, intermediate_hidden)
+            (peer_memory_mode, self.wfp4a8_decode, self._wfp4a8_bucket,
+             self.dispatcher, buffer_sizes) = _init_wfp4a8_buffer(
+                group, shape, peer_memory_mode, wfp4a8_decode,
+            )
+            self._wfp4a8_input = 0  # Manual input starts in linear order.
+        else:
+            peer_memory_mode = _validated_transport(mode, peer_memory_mode)
+        use_fabric = peer_memory_mode == _PEER_MEMORY_FABRIC
+
         use_w4a8_mls = (
             mode == "w4a8"
             and not _w4a8_hang_fix_slot
@@ -622,50 +749,29 @@ class SymmBuffer:
                     "WFP4A8 decode requires BF8 Packed8 weights; unset DG_EXPERIMENT_WFP4A8_PACKED8=0 "
                     "or disable WFP4A8 decode (wfp4a8_decode=False / DG_MEGA_WFP4A8_DECODE=0)."
                 )
-        use_wfp4a8_decode = (
-            want_wfp4a8_decode
-            and hasattr(_C, "wfp4a8_decode_mega_moe")
-            and (num_topk, hidden, intermediate_hidden) == (6, 5120, 2304)
-            and 1 <= group.size() <= 8
-            and num_experts % group.size() == 0
-            and 1 <= (num_experts // group.size()) <= 128
-            and 0 < num_max_tokens_per_rank <= WFP4A8_DECODE_MAX_TOKENS
-        )
-        if want_wfp4a8_decode and not use_wfp4a8_decode:
-            raise ValueError(
-                "WFP4A8 decode explicitly requested but unsupported for "
-                f"(ranks={group.size()}, experts={num_experts}, topk={num_topk}, "
-                f"hidden={hidden}, ih={intermediate_hidden}, cap={num_max_tokens_per_rank})."
-            )
-        self.wfp4a8_decode = False
-        self.dispatcher: Optional[MegaMoeDispatcher] = None
-        if use_wfp4a8_decode:
-            arch, num_cus = detect_device_arch_and_cus()
-            if arch == "gfx938" and num_cus in (64, 72):
-                num_ranks = group.size()
-                experts_per_rank = num_experts // num_ranks
-                contract = resolve_init_contract(
-                    quant_mode=mode, transport=peer_memory_mode, arch=arch, num_cus=num_cus,
-                    num_topk=num_topk, hidden=hidden, intermediate_hidden=intermediate_hidden,
-                    num_max_tokens_per_rank=num_max_tokens_per_rank,
+            if (hidden, intermediate_hidden) not in ((5120, 2304), (6144, 2048)):
+                raise ValueError(
+                    "WFP4A8 decode MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
+                    "and (hidden=6144, intermediate_hidden=2048), got "
+                    f"{hidden}/{intermediate_hidden}"
                 )
-                if (contract.weight_layout, contract.buffer_layout, contract.scale_mode) == (
-                    WFP4A8_DECODE_WEIGHT_LAYOUT, "decode_phased", WFP4A8_DECODE_SCALE_MODE,
-                ):
-                    kernel_metas = _C.list_mega_moe_kernels(
-                        "fp8_e4m3", "fp4_e2m1_packed", contract.weight_layout, contract.buffer_layout,
-                        num_topk, hidden, intermediate_hidden, experts_per_rank, num_ranks, num_cus,
-                    )
-                    self.dispatcher = MegaMoeDispatcher(
-                        arch=arch, num_cus=num_cus, contract=contract, num_experts=num_experts,
-                        num_ranks=num_ranks, num_topk=num_topk, hidden=hidden,
-                        intermediate_hidden=intermediate_hidden,
-                        num_max_tokens_per_rank=num_max_tokens_per_rank,
-                        pool_tokens=0, ring_pool_tokens=0, kernel_metas=kernel_metas,
-                        build_launch_config=_C.build_mega_moe_launch_config,
-                        rank_idx=group.rank(),
-                    )
-                    self.wfp4a8_decode = True
+            if (contract.weight_layout, contract.buffer_layout, contract.scale_mode) == (
+                WFP4A8_DECODE_WEIGHT_LAYOUT, "decode_phased", WFP4A8_DECODE_SCALE_MODE,
+            ):
+                kernel_metas = _C.list_mega_moe_kernels(
+                    "fp8_e4m3", "fp4_e2m1_packed", contract.weight_layout, contract.buffer_layout,
+                    num_topk, hidden, intermediate_hidden, experts_per_rank, num_ranks, num_cus,
+                )
+                self.dispatcher = MegaMoeDispatcher(
+                    arch=arch, num_cus=num_cus, contract=contract, num_experts=num_experts,
+                    num_ranks=num_ranks, num_topk=num_topk, hidden=hidden,
+                    intermediate_hidden=intermediate_hidden,
+                    num_max_tokens_per_rank=num_max_tokens_per_rank,
+                    pool_tokens=0, ring_pool_tokens=0, kernel_metas=kernel_metas,
+                    build_launch_config=_C.build_mega_moe_launch_config,
+                    rank_idx=group.rank(),
+                )
+                self.wfp4a8_decode = True
 
         if mode in ("w4a8", "wfp4a8") and not self.wfp4a8_decode:
             if mode == "wfp4a8":
@@ -742,16 +848,9 @@ class SymmBuffer:
         # 1. Compute buffer sizes
         #    ipc_bytes: uncached for P2P regions
         #    local_bytes: regular hipMalloc (with L2 cache) for GEMM staging
-        if self.wfp4a8_decode:
-            ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_wfp4a8_decode(
-                group.size(),
-                num_experts,
-                num_max_tokens_per_rank,
-                num_topk,
-                hidden,
-                intermediate_hidden,
-            )
-        elif mode in ("w4a8", "wfp4a8"):
+        if mode == "wfp4a8":
+            ipc_bytes, local_bytes, slice_fn = buffer_sizes
+        elif mode == "w4a8":
             ipc_bytes, local_bytes, slice_fn = get_symm_buffer_size(
                 group.size(),
                 num_experts,
@@ -997,7 +1096,12 @@ def get_symm_buffer_for_mega_moe(
     ``"int8"`` or ``"bf16"`` for peer writeback. All ranks must agree.
     BF16 uses twice the payload space. Decode selects its own format.
 
-    For WFP4A8, all ranks must use the same capacity and launch order.
+    For WFP4A8, all ranks must use the same phase, capacity, weight format,
+    fast_math setting and launch order. Explicit wfp4a8_decode=True selects
+    the phased Decode backend when supported. Set DG_MEGA_TACTIC on every
+    Prefill rank or leave it unset. The default BM64 path can use
+    FP8 return on EP8 with Packed8 weights and fast math. Its tuning tables
+    are keyed by aligned capacity and the actual local token count.
     Queue preprocessing, forward calls and graph replays on one stream per
     buffer, or order them with events. The device rotates peer-write slots
     automatically. Concurrent forwards require separate buffers.
@@ -2000,68 +2104,43 @@ def _wfp4a8_mega_moe(
             or getattr(l2_weights, "_megamoe_experimental_repacked", False)):
         raise ValueError("Old experimental packed8 weights must be repacked from the original FP4 codes")
 
-    if is_decode:
-        verify_weight_layout(l1_weights, WFP4A8_DECODE_WEIGHT_LAYOUT)
-        verify_weight_layout(l2_weights, WFP4A8_DECODE_WEIGHT_LAYOUT)
-        dispatcher = getattr(sym_buffer, "dispatcher", None)
-        kernel_handle = -1
-        launch_config = _DEFAULT_LAUNCH_CONFIG if _DEFAULT_LAUNCH_CONFIG is not None else _C.MegaMoeLaunchConfig()
-        if tactic is not None:
-            if isinstance(tactic, MoeTactic):
-                chosen = tactic
-            elif isinstance(tactic, str):
-                if dispatcher is None:
-                    raise RuntimeError("Explicit string tactic requires sym_buffer.dispatcher")
-                chosen = dispatcher.make_tactic(tactic, source="explicit")
-            else:
-                raise TypeError(f"Unsupported tactic type: {type(tactic).__name__}")
-            kernel_handle = chosen.kernel_handle
-            if chosen.launch_config is not None:
-                launch_config = chosen.launch_config
-        elif dispatcher is not None:
-            chosen = dispatcher.select(int(y.size(0)), int(tokens_all_ranks))
-            kernel_handle = chosen.kernel_handle
-            if chosen.launch_config is not None:
-                launch_config = chosen.launch_config
-
-        _C.wfp4a8_decode_mega_moe(
-            y,
-            l1_weights,
-            l2_weights,
-            l1_weights_sf,
-            l2_weights_sf,
-            sym_buffer.buffer,
-            sym_buffer.local_buffer,
-            sym_buffer.handle.buffer_ptrs,
-            sym_buffer.handle.signal_ptrs,
-            sym_buffer.group.rank(),
-            sym_buffer.num_max_tokens_per_rank,
-            num_experts,
-            num_topk,
-            activation_clamp,
-            fast_math,
-            kernel_handle,
-            launch_config,
-        )
-        return
-
-    _C.wfp4a8_mega_moe(
-        y,
-        l1_weights,
-        l2_weights,
-        l1_weights_sf,
-        l2_weights_sf,
-        sym_buffer.buffer,
-        sym_buffer.local_buffer,
-        sym_buffer.handle.buffer_ptrs,
-        sym_buffer.handle.signal_ptrs,
-        sym_buffer.group.rank(),
-        sym_buffer.num_max_tokens_per_rank,
-        num_experts,
-        num_topk,
-        activation_clamp,
-        fast_math,
+    dispatcher = getattr(sym_buffer, "dispatcher", None)
+    # Only the dedicated Packed8 fast path can use Prefill tactics. Preserve
+    # the input order actually written by preprocess even on a C++ fallback.
+    input_bucket = sym_buffer._wfp4a8_input if not is_decode else 0
+    can_dispatch = is_decode or (
+        input_bucket != 0 and fast_math and l1_weights.dim() in (5, 8) and l2_weights.dim() in (5, 8)
     )
+    if can_dispatch:
+        verify_weight_layout(l1_weights, WFP4A8_DECODE_WEIGHT_LAYOUT, "l1_weights")
+        verify_weight_layout(l2_weights, WFP4A8_DECODE_WEIGHT_LAYOUT, "l2_weights")
+
+    if isinstance(tactic, str):
+        if dispatcher is None:
+            raise RuntimeError("Explicit string tactic requires sym_buffer.dispatcher")
+        tactic = dispatcher.make_tactic(tactic, source="explicit")
+    elif tactic is not None and not isinstance(tactic, MoeTactic):
+        raise TypeError(f"Unsupported tactic type: {type(tactic).__name__}")
+    elif tactic is None and dispatcher is not None and (can_dispatch or dispatcher.has_env_override):
+        tactic = dispatcher.select(int(y.size(0)), int(tokens_all_ranks))
+
+    kernel_handle = -1 if tactic is None else tactic.kernel_handle
+    if kernel_handle >= 0 and not can_dispatch:
+        raise ValueError("WFP4A8 Prefill tactics require preprocessed inputs, Packed8 weights and fast_math")
+    launch_config = _DEFAULT_LAUNCH_CONFIG if _DEFAULT_LAUNCH_CONFIG is not None else _C.MegaMoeLaunchConfig()
+    if tactic is not None and tactic.launch_config is not None:
+        launch_config = tactic.launch_config
+    args = (
+        y, l1_weights, l2_weights, l1_weights_sf, l2_weights_sf,
+        sym_buffer.buffer, sym_buffer.local_buffer,
+        sym_buffer.handle.buffer_ptrs, sym_buffer.handle.signal_ptrs,
+        sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
+        num_experts, num_topk, activation_clamp, fast_math,
+    )
+    if is_decode:
+        _C.wfp4a8_decode_mega_moe(*args, kernel_handle, launch_config)
+    else:
+        _C.wfp4a8_mega_moe(*args, input_bucket, kernel_handle, launch_config)
 
 
 def wfp4a8_mega_moe(
@@ -2350,7 +2429,9 @@ def mega_moe_preprocess(
             sym_buffer.topk_idx,
             sym_buffer.topk_weights,
             int(num_tokens),
+            sym_buffer._wfp4a8_bucket,
         )
+        sym_buffer._wfp4a8_input = sym_buffer._wfp4a8_bucket
         return
     if mode != "w8a8":
         raise ValueError(f"mode must be 'w8a8', 'w4a8', or 'wfp4a8', got {mode!r}")
