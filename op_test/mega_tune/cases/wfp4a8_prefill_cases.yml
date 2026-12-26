@@ -1,0 +1,42 @@
+# V4.1 EP8, automatic BM64 prefill, NG1, raw channelwise weight scales.
+# Keep exact-size runs and the long-lived 8192 buffer in distinct contracts.
+quant_mode: wfp4a8
+weight_layout: hipc_n32_tile256_bf8
+buffer_layout: wfp4a8_prefill
+transport: ipc
+
+cases:
+  - &v41
+    name: v41_ep8_cap256
+    num_experts: 384
+    num_ranks: 8
+    num_topk: 6
+    hidden: 5120
+    intermediate_hidden: 2304
+    capacity: 256
+    tokens: [256]
+
+  - <<: *v41
+    name: v41_ep8_cap512
+    capacity: 512
+    tokens: [512]
+
+  - <<: *v41
+    name: v41_ep8_cap1024
+    capacity: 1024
+    tokens: [1024]
+
+  - <<: *v41
+    name: v41_ep8_cap2048
+    capacity: 2048
+    tokens: [2048]
+
+  - <<: *v41
+    name: v41_ep8_cap4096
+    capacity: 4096
+    tokens: [4096]
+
+  - <<: *v41
+    name: v41_ep8_cap8192
+    capacity: 8192
+    tokens: [256, 512, 1024, 2048, 4096, 8192]

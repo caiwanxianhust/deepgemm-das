@@ -27,6 +27,7 @@ from .dispatcher import InitContract
 WFP4A8_DECODE_WEIGHT_LAYOUT = "hipc_n32_tile256_bf8"
 WFP4A8_DECODE_SCALE_MODE = "channelwise_fp32"
 WFP4A8_DECODE_MAX_TOKENS = 256
+WFP4A8_PREFILL_BUFFER_LAYOUT = "wfp4a8_prefill"
 
 
 def _default_contract(
@@ -56,7 +57,15 @@ def _env_override_contract(
     num_max_tokens_per_rank: int,
     decode: Optional[bool] = None,
 ) -> Optional[InitContract]:
-    del quant_mode, transport, num_max_tokens_per_rank, decode
+    # The caller chooses the phase before resolving a policy. A Prefill
+    # buffer remains Prefill even when its capacity also fits Decode.
+    if quant_mode == "wfp4a8" and decode is False:
+        return InitContract(
+            quant_mode=quant_mode, transport=transport,
+            weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+            buffer_layout=WFP4A8_PREFILL_BUFFER_LAYOUT,
+            scale_mode=WFP4A8_DECODE_SCALE_MODE,
+        )
     return None
 
 
@@ -128,7 +137,10 @@ def resolve_init_contract(
     config_root: Optional[Path] = None,
     decode: Optional[bool] = None,
 ) -> InitContract:
-    """Resolve env > CU-specific policy > defaults; W4A8 defaults stay legacy.
+    """Resolve explicit phase > CU-specific policy > defaults.
+
+    WFP4A8 Prefill passes decode=False to use the BM64 buffer contract.
+    The original Decode policy is used when the phase is unspecified.
 
     ``decode=True`` explicitly selects W4A8 FAST3, while ``decode=False`` pins
     its legacy layout. Automatic FAST3 policies require a known capacity <=256.

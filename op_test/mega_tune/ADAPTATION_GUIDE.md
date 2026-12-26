@@ -30,7 +30,9 @@
 
 ### 1.2 为候选核写一个包装结构并登记
 
-WFP4A8 decode 的绑定和启动入口在 `csrc/megamoe/mega_moe_wfp4a8.cu`，模板包装、实例化和登记在 `csrc/megamoe/inst/inst_wfp4a8_decode.cu`。两份源码各自由 hipify 生成对应的 `.hip` 编译产物。
+WFP4A8 Decode 的绑定和启动入口在 `csrc/megamoe/mega_moe_wfp4a8_decode.cu`，模板包装、实例化和登记在 `csrc/megamoe/inst/inst_wfp4a8_decode.cu`。Prefill 对应 `mega_moe_wfp4a8.cu` 和 `inst/inst_wfp4a8_prefill.cu`。
+
+WFP4A8 Prefill 的 4096 和 8192 容量共用一个输入桶，默认调度参数可能不同。Prefill 注册 `query_hw_attrs_with_capacity` 和 `suggest_launch_axes_with_capacity`，由调优工具传入实际容量。其他场景沿用下面的回调签名。
 
 每个候选核需要给注册表提供最多 4 个小函数：
 1. **`query_hw_attrs`（必填）**：查一下这个核占多少寄存器、有没有寄存器溢出（spill）、每个 CU 最多能同时驻留几个块，以及默认启动时的 `grid_size` / `num_dispatch_ctas`。
@@ -177,6 +179,8 @@ else:
 - `compute_reference(...)`：用纯 PyTorch（`dist.all_gather` + 本地专家计算 + `dist.reduce_scatter`）算出标准参考输出，**不要依赖 `deep_ep` 或 `rocshmem`**，省显存且多卡更稳。
 - `preprocess(...)`：调用你的预处理函数。
 - `launch(..., tactic)`：把 `tactic` 透传给你的算子（当 `tactic.kernel_handle == -1` 时会自动跑你的 C++ 默认逻辑，作为测速对比基准）。
+
+WFP4A8 通过 `buffer_layout` 区分 Decode 和 Prefill。两者共享 Packed8 权重，分别使用整行和分组量化参考。Prefill 的布局由建 buffer 时的容量与输入桶决定。其离线数据只写精确容量表，不参与下述跨布局初始化策略生成，详见 [Prefill 调优](README.md#prefill)。
 
 ### 3.2 在 `op_test/mega_tune/cases/` 里写一个场景 YAML
 
