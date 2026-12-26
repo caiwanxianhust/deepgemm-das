@@ -16,10 +16,25 @@ import torch
 import torch.distributed as dist
 
 
+COMBINE_DTYPE_CODES = {"int8": 0, "fp8": 1, "bf16": 2}
+DEFAULT_COMBINE_DTYPE = "fp8"
+
+
+def normalize_combine_dtype(combine_dtype: str) -> str:
+    if not isinstance(combine_dtype, str) or combine_dtype not in COMBINE_DTYPE_CODES:
+        raise ValueError(
+            f"combine_dtype must be one of {sorted(COMBINE_DTYPE_CODES)}, got {combine_dtype!r}"
+        )
+    return combine_dtype
+
+
 class W4A8Mls:
     """Owns 2-slot P2P IPC/Fabric ring + 1-slot local work buffer for W4A8 MLS."""
 
-    def __init__(self, owner, native, peer_memory_mode: str):
+    def __init__(
+        self, owner, native, peer_memory_mode: str,
+        combine_dtype: str = DEFAULT_COMBINE_DTYPE,
+    ):
         if not hasattr(native, "w4a8_mls_launch"):
             raise RuntimeError(
                 "W4A8 MLS MegaMoE is not in this build. Rebuild for gfx938 without "
@@ -28,6 +43,16 @@ class W4A8Mls:
         group = owner.group
         ranks = group.size()
         rank = group.rank()
+        # Report invalid values collectively so peers cannot enter IPC setup
+        # while one rank raises before the first collective.
+        modes = [None] * ranks
+        dist.all_gather_object(modes, combine_dtype if isinstance(combine_dtype, str) else None, group)
+        for mode in modes:
+            normalize_combine_dtype(mode)
+        if any(mode != combine_dtype for mode in modes):
+            raise ValueError(f"W4A8 MLS combine_dtype must match across ranks, got {modes}")
+        self.combine_dtype = combine_dtype
+        self.combine_dtype_code = COMBINE_DTYPE_CODES[combine_dtype]
         sizes = native.w4a8_mls_layout_sizes(
             ranks,
             owner.num_experts,
@@ -35,6 +60,7 @@ class W4A8Mls:
             owner.num_topk,
             owner.hidden,
             owner.intermediate_hidden,
+            self.combine_dtype_code,
         )
         uncached_bytes = int(sizes["uncached_bytes"])
         combine_bytes = int(sizes["combine_bytes"])
@@ -204,7 +230,8 @@ class W4A8Mls:
                 f"Local={local_bytes / (1024 * 1024):.2f} MB (1-slot), "
                 f"ranks={ranks} experts={owner.num_experts} "
                 f"T_max={owner.num_max_tokens_per_rank} topk={owner.num_topk} "
-                f"H={owner.hidden} IH={owner.intermediate_hidden}",
+                f"H={owner.hidden} IH={owner.intermediate_hidden} "
+                f"combine={combine_dtype}",
                 flush=True,
             )
         except Exception:
@@ -278,6 +305,7 @@ class W4A8Mls:
             owner.num_topk,
             float(activation_clamp),
             bool(fast_math),
+            self.combine_dtype_code,
         )
         self.pending = False
         self.pending_stream = None

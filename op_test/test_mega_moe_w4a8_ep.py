@@ -26,7 +26,7 @@ full serving runtime. CHECK_RST=0 skips golden and checks only finite output.
 
 Run from the DeepGEMM root (token counts are per rank):
     PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-      python3 op_test/test_mega_moe_w4a8_ep.py 8 specific 4096
+      python3 op_test/test_mega_moe_w4a8_ep.py 8 specific 4096 --combine-dtype int8
     PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
       python3 op_test/test_mega_moe_w4a8_ep.py 8 specific 128
 
@@ -73,12 +73,12 @@ Env:
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import math
 import os
 from w4a8_hang_watchdog import hang_watchdog
-import sys
 import time
 from contextlib import nullcontext
 from datetime import datetime
@@ -882,7 +882,7 @@ def _emit_case_result(row: dict) -> None:
 # Per-rank driver
 # ---------------------------------------------------------------------------
 def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
-                intermediate_size, async_mode, rank_offset=0):
+                intermediate_size, async_mode, rank_offset=0, combine_dtype=None):
     local_device = local_rank
     rank = rank_offset + local_rank
     os.environ.setdefault("MASTER_ADDR", "localhost")
@@ -1067,7 +1067,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     if os.environ.get("DG_PREALLOC_SYMM", "0") == "1":
         sym_buf_pre = megamoe.get_symm_buffer_for_mega_moe(
             group, num_experts, capacity, top_k, hidden_size,
-            intermediate_size, mode="w4a8",
+            intermediate_size, mode="w4a8", combine_dtype=combine_dtype,
         )
         print(f"[rank {rank}] preallocated SymmBuffer before golden", flush=True)
 
@@ -1152,7 +1152,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     if sym_buf is None:
         sym_buf = megamoe.get_symm_buffer_for_mega_moe(
             group, num_experts, capacity, top_k, hidden_size,
-            intermediate_size, mode="w4a8",
+            intermediate_size, mode="w4a8", combine_dtype=combine_dtype,
         )
     with hang_watchdog(sym_buf, rank, num_ranks, num_experts,
                        sym_buf.num_max_tokens_per_rank, top_k):
@@ -1330,13 +1330,13 @@ def _resolve_shape_config(num_ranks: int):
     return hidden_size, intermediate_size, top_k, num_experts
 
 
-def test_w4a8_low_latency_ep(num_ranks: int, local_tokens: int = 64):
+def test_w4a8_low_latency_ep(num_ranks: int, local_tokens: int = 64, combine_dtype=None):
     _, _, local_nproc, rank_offset = _resolve_multinode_plan(num_ranks)
     hidden_size, intermediate_size, top_k, num_experts = _resolve_shape_config(num_ranks)
     mp.spawn(
         ep_per_rank,
         args=(num_ranks, num_experts, top_k, num_ranks * local_tokens,
-              hidden_size, intermediate_size, True, rank_offset),
+              hidden_size, intermediate_size, True, rank_offset, combine_dtype),
         nprocs=local_nproc, join=True,
     )
 
@@ -1371,29 +1371,32 @@ def tokens_for_mode(mode: str, specific_tokens=None):
 
 
 def parse_run_plan():
-    num_ranks = (int(sys.argv[1]) if len(sys.argv) > 1
-                 else int(os.environ.get("W4A8_NUM_RANKS", "4")))
-    arg2 = sys.argv[2] if len(sys.argv) > 2 else ""
+    parser = argparse.ArgumentParser(description="W4A8 MegaMoE EP test")
+    parser.add_argument("ranks", nargs="?", type=int, default=os.environ.get("W4A8_NUM_RANKS", "4"))
+    parser.add_argument("mode_or_tokens", nargs="?", default="")
+    parser.add_argument("tokens", nargs="?", default="")
+    parser.add_argument("--combine-dtype", choices=("int8", "fp8", "bf16"),
+                        help="W4A8 MLS prefill peer writeback format (default: fp8)")
+    args = parser.parse_args()
+    arg2 = args.mode_or_tokens
     env_mode = os.environ.get("W4A8_TOKEN_MODE", "").strip().lower()
     env_tokens = _parse_token_list(os.environ.get("W4A8_LOCAL_TOKENS", ""))
     if arg2:
         key = arg2.lower()
         if key in TOKEN_MODE_ALIASES:
             mode = TOKEN_MODE_ALIASES[key]
-            extra = sys.argv[3] if len(sys.argv) > 3 else ""
-            specific = _parse_token_list(extra) if extra else env_tokens
+            specific = _parse_token_list(args.tokens) if args.tokens else env_tokens
         else:
             mode = "specific"
             specific = _parse_token_list(arg2)
-            if len(sys.argv) > 3:
-                specific.extend(_parse_token_list(sys.argv[3]))
+            specific.extend(_parse_token_list(args.tokens))
     elif env_mode:
         if env_mode not in TOKEN_MODE_ALIASES:
             raise SystemExit(f"unknown W4A8_TOKEN_MODE={env_mode}")
         mode, specific = TOKEN_MODE_ALIASES[env_mode], env_tokens
     else:
         mode, specific = "default", [64]
-    return num_ranks, mode, tokens_for_mode(mode, specific)
+    return args.ranks, mode, tokens_for_mode(mode, specific), args.combine_dtype
 
 
 def _geomean(vals):
@@ -1401,7 +1404,7 @@ def _geomean(vals):
     return math.exp(sum(math.log(v) for v in pos) / len(pos)) if pos else 0.0
 
 
-def run_token_mode(num_ranks: int, mode: str, cases) -> str:
+def run_token_mode(num_ranks: int, mode: str, cases, combine_dtype=None) -> str:
     nnodes, node_rank, local_nproc, rank_offset = _resolve_multinode_plan(num_ranks)
     hidden_size, intermediate_size, top_k, num_experts = _resolve_shape_config(num_ranks)
     os.makedirs(CSV_DIR, exist_ok=True)
@@ -1433,7 +1436,7 @@ def run_token_mode(num_ranks: int, mode: str, cases) -> str:
         print(f"\n######## mode={mode} local_tokens={local_tokens} ########", flush=True)
         status, err = "PASS", ""
         try:
-            test_w4a8_low_latency_ep(num_ranks, local_tokens)
+            test_w4a8_low_latency_ep(num_ranks, local_tokens, combine_dtype)
         except Exception as exc:
             status = "FAIL"
             err = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:2000]
@@ -1497,6 +1500,5 @@ def run_token_mode(num_ranks: int, mode: str, cases) -> str:
 
 
 if __name__ == "__main__":
-    _num_ranks, _mode, _cases = parse_run_plan()
-    run_token_mode(_num_ranks, _mode, _cases)
+    run_token_mode(*parse_run_plan())
     print("W4A8 EP test PASS", flush=True)

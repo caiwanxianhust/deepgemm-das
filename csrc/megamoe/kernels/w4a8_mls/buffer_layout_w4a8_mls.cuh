@@ -112,20 +112,33 @@ struct UncachedIpcOffsets {
     }
 };
 
+// Combine payload format selected by the frontend `combine_dtype` argument.
+// Int8 and Fp8 share the 1-byte-per-element layout and per-256-col scale array;
+// Bf16 writes 2-byte elements directly and does not use the scale array.
+enum class CombineDtype : int {
+    Int8 = 0,
+    Fp8  = 1,
+    Bf16 = 2,
+};
+
 // Offsets inside each Combine P2P slot (identical on all ranks)
 struct CombineIpcOffsets {
-    uint64_t off_comb_i8;   // int8_t[T_max * topk * H]
-    uint64_t off_comb_sc;   // float[T_max * topk * (H / 256)]
+    uint64_t off_comb_data; // int8/fp8: int8_t[T_max * topk * H]; bf16: uint16_t[T_max * topk * H]
+    uint64_t off_comb_sc;   // float[T_max * topk * (H / 256)]; unused by bf16
     uint64_t total_bytes;
 
     __host__ __device__ static inline CombineIpcOffsets compute(
-        uint32_t t_max, uint32_t topk, uint32_t hidden)
+        uint32_t t_max, uint32_t topk, uint32_t hidden,
+        CombineDtype dtype = CombineDtype::Int8)
     {
         CombineIpcOffsets o{};
         const uint64_t n_blk_l2 = hidden / 256u;
+        const uint64_t elem_bytes = (dtype == CombineDtype::Bf16) ? sizeof(uint16_t) : sizeof(int8_t);
         uint64_t cur = 0;
-        o.off_comb_i8 = cur;
-        cur = align256_u64(cur + uint64_t(t_max) * topk * hidden * sizeof(int8_t));
+        o.off_comb_data = cur;
+        cur = align256_u64(cur + uint64_t(t_max) * topk * hidden * elem_bytes);
+        // Keep the scale region allocated in every mode so the offset is valid
+        // for the fixed-format decode kernels on the same buffer.
         o.off_comb_sc = cur;
         cur = align256_u64(cur + uint64_t(t_max) * topk * n_blk_l2 * sizeof(float));
         // Reserve Direct BF16 Combine space for PD-separated Decode capacities (t_max <= 256).

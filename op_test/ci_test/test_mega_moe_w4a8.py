@@ -213,7 +213,8 @@ def run_case(rank_idx, args, t_local):
     ).add_(0.5).mul_(0.25 / (ih ** 0.5))
 
     sym_buffer = megamoe.get_symm_buffer_for_mega_moe(
-        group, num_experts, t_local, topk, hidden, ih, mode=mode
+        group, num_experts, t_local, topk, hidden, ih, mode=mode,
+        combine_dtype=args.combine_dtype,
     )
     path, l1_group_size = _detect_w4a8_path(sym_buffer, hidden, ih)
 
@@ -241,6 +242,7 @@ def run_case(rank_idx, args, t_local):
         megamoe.fp8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
             activation_clamp=args.clamp, fast_math=args.fast_math, mode=mode,
+            combine_dtype=args.combine_dtype,
         )
         return y
 
@@ -292,6 +294,8 @@ def run_case(rank_idx, args, t_local):
 
 
 def add_case_arguments(p):
+    p.add_argument("--combine-dtype", choices=("int8", "fp8", "bf16"),
+                   help="W4A8 MLS prefill peer writeback format (default: fp8)")
     p.add_argument("--local-experts", type=int, default=48)
     p.add_argument("--hidden", type=int, default=5120)
     p.add_argument("--intermediate-hidden", type=int, default=2304)

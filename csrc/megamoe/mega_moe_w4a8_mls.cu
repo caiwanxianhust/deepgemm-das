@@ -72,13 +72,22 @@ static void check_mls_shape_and_topology(
                 "W4A8 MLS requires intermediate_hidden >= 256 and intermediate_hidden % 256 == 0, got ", ih);
 }
 
+static void check_mls_combine_dtype(int combine_dtype)
+{
+    TORCH_CHECK(combine_dtype >= 0 && combine_dtype <= 2,
+                "W4A8 MLS combine_dtype must be 0 (int8), 1 (fp8) or 2 (bf16), got ", combine_dtype);
+}
+
 static pybind11::dict w4a8_mls_layout_sizes(
-    int num_ranks, int num_experts, int t_max, int num_topk, int hidden, int ih)
+    int num_ranks, int num_experts, int t_max, int num_topk, int hidden, int ih,
+    int combine_dtype = 0)
 {
     check_mls_shape_and_topology(num_ranks, num_experts, t_max, num_topk, hidden, ih);
+    check_mls_combine_dtype(combine_dtype);
     const uint32_t epr = static_cast<uint32_t>(num_experts / num_ranks);
     const auto u_off = UncachedIpcOffsets::compute(num_ranks, epr, t_max, num_topk, hidden);
-    const auto c_off = CombineIpcOffsets::compute(t_max, num_topk, hidden);
+    const auto c_off = CombineIpcOffsets::compute(
+        t_max, num_topk, hidden, static_cast<CombineDtype>(combine_dtype));
     const auto l_off = LocalWorkOffsets::compute(num_ranks, epr, t_max, num_topk, hidden, ih);
 
     pybind11::dict d;
@@ -346,9 +355,11 @@ static void w4a8_mls_launch(
     int t_max,
     int num_topk,
     float activation_clamp,
-    bool fast_math)
+    bool fast_math,
+    int combine_dtype = 0)
 {
     require_mls_gfx938();
+    check_mls_combine_dtype(combine_dtype);
     TORCH_CHECK(activation_clamp >= 0.0f, "activation_clamp must be >= 0");
     TORCH_CHECK(rank >= 0 && rank < num_ranks, "W4A8 MLS invalid rank");
     TORCH_CHECK(y.is_cuda() && y.is_contiguous() && y.dim() == 2 &&
@@ -387,6 +398,7 @@ static void w4a8_mls_launch(
 
     // Pull CTA count heuristics validated on gfx938 B2B sweeps + small-IH regime scaling
     const bool is_v41 = (hidden == 5120 && ih == 2304 && (num_topk == 6 || num_topk == 3));
+    const bool is_hy4_flash = (hidden == 1536 && ih == 1536 && num_topk == 16);
     const bool is_v42 = (hidden == 6144 && ih == 2048 && num_topk == 8);
     const int def_p     = is_v41 ? 24
                         : is_v42 ? ((T <= 512) ? 16 : 24)
@@ -415,7 +427,8 @@ static void w4a8_mls_launch(
                              (use_bf16 || (T <= 128 && int64_t(T) * num_topk < 16ll * epr)));
 
     const auto u_off = UncachedIpcOffsets::compute(num_ranks, epr, t_max, num_topk, hidden);
-    const auto c_off = CombineIpcOffsets::compute(t_max, num_topk, hidden);
+    const auto c_off = CombineIpcOffsets::compute(
+        t_max, num_topk, hidden, static_cast<CombineDtype>(combine_dtype));
 
     MlsFusedParams P{};
     P.out_y       = reinterpret_cast<uint16_t*>(y.data_ptr());
@@ -442,6 +455,7 @@ static void w4a8_mls_launch(
     P.P_arg       = p_arg;
     P.P_hot       = p_hot;
     P.clamp_val   = activation_clamp;
+    P.combine_mode = static_cast<CombineDtype>(combine_dtype);
 
     if (use_decode) {
         // Optimized BK=128 Decode4W outperforms Decode1W across all shapes (including T=1, 8
@@ -541,6 +555,16 @@ static void w4a8_mls_launch(
         } else {
             launch_inst(w4a8_mls_fused_kernel<5120, 2304, 3, 0, false, true>);
         }
+    } else if (!force_generic && is_hy4_flash) {
+        if (!fast_math) {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 0, false, false>);
+        } else if (use_bm96) {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 0, true, true>);
+        } else if (l1_sched == 1) {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 1, false, true>);
+        } else {
+            launch_inst(w4a8_mls_fused_kernel<1536, 1536, 16, 0, false, true>);
+        }
     } else if (!force_generic && is_v42) {
         // V4.2 fast path: H=6144, IH=2048, topk=8 (Stage D BM96 dual-instantiation)
         if (!fast_math) {
@@ -603,7 +627,10 @@ static pybind11::dict w4a8_mls_query_occupancy() {
 }
 
 void register_w4a8_mls_bindings(pybind11::module& m) {
-    m.def("w4a8_mls_layout_sizes", &w4a8_mls_layout_sizes);
+    m.def("w4a8_mls_layout_sizes", &w4a8_mls_layout_sizes,
+          pybind11::arg("num_ranks"), pybind11::arg("num_experts"), pybind11::arg("t_max"),
+          pybind11::arg("num_topk"), pybind11::arg("hidden"), pybind11::arg("ih"),
+          pybind11::arg("combine_dtype") = 0);
     m.def("w4a8_mls_allocate_cached_ipc_buffer", &w4a8_mls_allocate_cached_ipc_buffer,
           pybind11::arg("num_bytes"));
     m.def("w4a8_mls_init_local_work", &w4a8_mls_init_local_work);
@@ -611,6 +638,11 @@ void register_w4a8_mls_bindings(pybind11::module& m) {
     m.def("w4a8_mls_repack_weights", &w4a8_mls_repack_weights);
     m.def("w4a8_mls_prepare_and_preprocess", &w4a8_mls_prepare_and_preprocess);
     m.def("w4a8_mls_launch", &w4a8_mls_launch,
+          pybind11::arg("y"), pybind11::arg("w13_ob"), pybind11::arg("w2_ob"),
+          pybind11::arg("w13s_tmaj"), pybind11::arg("w2s_ob"), pybind11::arg("local_buf"),
+          pybind11::arg("rank"), pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
+          pybind11::arg("t_max"), pybind11::arg("num_topk"), pybind11::arg("activation_clamp"),
+          pybind11::arg("fast_math"), pybind11::arg("combine_dtype") = 0,
           pybind11::call_guard<pybind11::gil_scoped_release>());
     m.def("w4a8_mls_query_occupancy", &w4a8_mls_query_occupancy);
 }

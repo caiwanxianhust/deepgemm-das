@@ -21,6 +21,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include <cstdint>
+#include <type_traits>
 
 #include "mls_gemm_core.cuh"
 #include "buffer_layout_w4a8_mls.cuh"
@@ -52,7 +53,129 @@ struct MlsFusedParams {
     int   P_arg;
     int   P_hot;
     float clamp_val;
+    CombineDtype combine_mode;
 };
+
+// Pack 4 FP32 values scaled by `inv` into 4 E4M3FN bytes (saturated to +-448).
+__device__ __forceinline__ uint32_t pack_f32x4_to_fp8_e4m3x4(
+    float f0, float f1, float f2, float f3, float inv)
+{
+    uint32_t pk = __builtin_hcu_cvt_pk_fp8_f32(f0 * inv, f1 * inv, 0u, false);
+    pk = __builtin_hcu_cvt_pk_fp8_f32(f2 * inv, f3 * inv, pk, true);
+    return pk;
+}
+
+// Accumulate 16 INT8 or FP8 values (4 packed words) into 8 f32x2 lanes.
+__device__ __forceinline__ void combine_accum_quant16(
+    f32x2_t (&acc)[8], intx4 q, float s, bool is_fp8)
+{
+    const f32x2_t sv = {s, s};
+    if (!is_fp8) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int32_t v = q[j];
+            acc[2 * j + 0] = pk_fma_f32(f32x2_t{cvt_i8_b0(v), cvt_i8_b1(v)}, sv, acc[2 * j + 0]);
+            acc[2 * j + 1] = pk_fma_f32(f32x2_t{cvt_i8_b2(v), cvt_i8_b3(v)}, sv, acc[2 * j + 1]);
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int32_t v = q[j];
+            const auto lo = __builtin_hcu_cvt_pk_f32_fp8(v, 0);
+            const auto hi = __builtin_hcu_cvt_pk_f32_fp8(v, 1);
+            acc[2 * j + 0] = pk_fma_f32(f32x2_t{lo[0], lo[1]}, sv, acc[2 * j + 0]);
+            acc[2 * j + 1] = pk_fma_f32(f32x2_t{hi[0], hi[1]}, sv, acc[2 * j + 1]);
+        }
+    }
+}
+
+// Accumulate 16 BF16 values (two 16-byte loads) into 8 f32x2 lanes.
+__device__ __forceinline__ void combine_accum_bf16x16(
+    f32x2_t (&acc)[8], intx4 q0, intx4 q1, float w)
+{
+    const f32x2_t sv = {w, w};
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t a = uint32_t(q0[j]);
+        const uint32_t b = uint32_t(q1[j]);
+        acc[j] = pk_fma_f32(
+            f32x2_t{bf16_bits_to_f32(a & 0xffffu), bf16_bits_to_f32(a >> 16)}, sv, acc[j]);
+        acc[4 + j] = pk_fma_f32(
+            f32x2_t{bf16_bits_to_f32(b & 0xffffu), bf16_bits_to_f32(b >> 16)}, sv, acc[4 + j]);
+    }
+}
+
+// Clamp tail routes to keep three unconditional loads per route. The second
+// group has exactly 12 loads outstanding when the first group is consumed.
+template <bool Direct>
+__device__ __forceinline__ void combine_topk_4x2(
+    f32x2_t (&acc)[8], const uint8_t* data, const float* scales, const float* topk_w,
+    int tok, int topk, int H, int col, bool is_fp8)
+{
+    using Aux = std::conditional_t<Direct, intx4, float>;
+    Aux auxA[4], auxB[4];
+    float wA[4], wB[4];
+    intx4 qA[4], qB[4];
+    const int64_t tok_k_base = int64_t(tok) * topk;
+    const int last_k = topk - 1;
+
+    auto load_grp = [&](int k_start, Aux (&aux)[4], float (&ww)[4], intx4 (&qq)[4]) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int64_t tk_i = tok_k_base + min(k_start + i, last_k);
+            ww[i] = gld_f32(topk_w + tk_i);
+            if constexpr (Direct) {
+                const auto* row = reinterpret_cast<const uint16_t*>(data) + tk_i * H + col;
+                qq[i] = gld_i32x4(row);
+                aux[i] = gld_i32x4(row + 8);
+            } else {
+                aux[i] = gld_f32(scales + tk_i * (H / 256) + col / 256);
+                qq[i] = gld_i32x4(data + tk_i * H + col);
+            }
+        }
+    };
+    auto acc_grp = [&](int n_cur, const Aux (&aux)[4], const float (&ww)[4], const intx4 (&qq)[4]) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (i < n_cur) {
+                if constexpr (Direct) combine_accum_bf16x16(acc, qq[i], aux[i], ww[i]);
+                else combine_accum_quant16(acc, qq[i], aux[i] * ww[i], is_fp8);
+            }
+        }
+    };
+
+    for (int k0 = 0; k0 < topk; k0 += 8) {
+        const int n_a = min(4, topk - k0);
+        const int n_b = (k0 + 4 < topk) ? min(4, topk - (k0 + 4)) : 0;
+        if (n_b > 0) {
+            load_grp(k0, auxA, wA, qA);
+            __builtin_amdgcn_sched_barrier(0);
+            load_grp(k0 + 4, auxB, wB, qB);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(12)\n"
+                         : "+v"(auxA[0]), "+v"(auxA[1]), "+v"(auxA[2]), "+v"(auxA[3]),
+                           "+v"(wA[0]),  "+v"(wA[1]),  "+v"(wA[2]),  "+v"(wA[3]),
+                           "+v"(qA[0]),  "+v"(qA[1]),  "+v"(qA[2]),  "+v"(qA[3]) :: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            acc_grp(n_a, auxA, wA, qA);
+            asm volatile("s_waitcnt vmcnt(0)\n"
+                         : "+v"(auxB[0]), "+v"(auxB[1]), "+v"(auxB[2]), "+v"(auxB[3]),
+                           "+v"(wB[0]),  "+v"(wB[1]),  "+v"(wB[2]),  "+v"(wB[3]),
+                           "+v"(qB[0]),  "+v"(qB[1]),  "+v"(qB[2]),  "+v"(qB[3]) :: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            acc_grp(n_b, auxB, wB, qB);
+        } else {
+            load_grp(k0, auxA, wA, qA);
+            __builtin_amdgcn_sched_barrier(0);
+            asm volatile("s_waitcnt vmcnt(0)\n"
+                         : "+v"(auxA[0]), "+v"(auxA[1]), "+v"(auxA[2]), "+v"(auxA[3]),
+                           "+v"(wA[0]),  "+v"(wA[1]),  "+v"(wA[2]),  "+v"(wA[3]),
+                           "+v"(qA[0]),  "+v"(qA[1]),  "+v"(qA[2]),  "+v"(qA[3]) :: "memory");
+            __builtin_amdgcn_sched_barrier(0);
+            acc_grp(n_a, auxA, wA, qA);
+        }
+    }
+}
 
 // General branch-free scalar binary search over exp_blk_pref[0..epr] (epr <= 128).
 __device__ __forceinline__ uint32_t binsearch_epr_smem(
@@ -100,7 +223,7 @@ __device__ __forceinline__ void rank_barrier_wave0(
 
 // ============================================================================
 // Inline full-row BF16 -> INT8 + packed {float scale, int32_t rsum}
-//   - Compile-time fast path (kIH > 0): 1-pass double-buffered (IH=2048/2304)
+//   - Compile-time fast path (kIH > 0): 1-pass double-buffered (IH=1536/2048/2304)
 //   - Generic runtime path  (kIH == 0):
 //       * IH <= 2560: 1-pass double-buffered with static_for<5> (0 spill)
 //       * IH >  2560: 2-pass streaming (4 VGPR, supports arbitrary IH % 256 == 0)
@@ -124,7 +247,7 @@ __device__ __forceinline__ void fast_fullrow_bf16_to_i8_sfrsum(
     if (row0 >= r_end) return;
 
     if constexpr (kIH > 0) {
-        constexpr int kIters = (kIH + 511) / 512;  // 4 (IH=2048), 5 (IH=2304)
+        constexpr int kIters = (kIH + 511) / 512;  // 3 (IH=1536), 4 (IH=2048), 5 (IH=2304)
         constexpr bool kExact512 = (kIH % 512 == 0);
 
         auto ld_row = [&](int r, u32x4_t (&dst)[kIters]) {
@@ -142,7 +265,10 @@ __device__ __forceinline__ void fast_fullrow_bf16_to_i8_sfrsum(
         };
 
         auto wait_row = [&](u32x4_t (&buf)[kIters]) {
-            if constexpr (kIters == 4) {
+            if constexpr (kIters == 3) {
+                asm volatile("s_waitcnt vmcnt(0)\n"
+                             : "+v"(buf[0]), "+v"(buf[1]), "+v"(buf[2]) :: "memory");
+            } else if constexpr (kIters == 4) {
                 asm volatile("s_waitcnt vmcnt(0)\n"
                              : "+v"(buf[0]), "+v"(buf[1]), "+v"(buf[2]), "+v"(buf[3]) :: "memory");
             } else {
@@ -423,7 +549,8 @@ __device__ __forceinline__ void l1_mls_256t_tile_ob(
 }
 
 // ============================================================================
-// L2 U1_OFFSET_BIN MLS GEMM + per-256-col INT8 P2P Combine Writeback
+// L2 U1_OFFSET_BIN MLS GEMM + P2P Combine Writeback
+//   combine_mode 0: INT8 + per-256-col scale; 1: FP8 E4M3 + scale; 2: direct BF16
 // ============================================================================
 template <int BM, int kH, int kIH, int kTopk>
 __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
@@ -443,9 +570,10 @@ __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
     int lane_id,
     const int (&l2_bands)[2],
     char* smem_a,
-    int runtime_h = kH,
-    int runtime_ih = kIH,
-    int runtime_topk = kTopk)
+    int runtime_h,
+    int runtime_ih,
+    int runtime_topk,
+    CombineDtype combine_mode)
 {
     constexpr int M_TILES = BM / 16;
     constexpr int N_CHUNKS = BM / 32;
@@ -515,7 +643,8 @@ __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
     uint32_t* sm_meta    = reinterpret_cast<uint32_t*>(smem_a + 14848);
     uint64_t* sm_peers_c = reinterpret_cast<uint64_t*>(smem_a + 15360);
 
-    if (lane_id < 16) {
+    const bool quantized = (combine_mode != CombineDtype::Bf16);
+    if (quantized && lane_id < 16) {
         #pragma unroll
         for (int mi = 0; mi < M_TILES; ++mi) sm_amax[warp_id * 128 + mi * 16 + r_ep] = w_amax[mi];
     }
@@ -527,12 +656,23 @@ __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
 
     if (tid_ep < BM) {
         if (tid_ep < valid_m) {
-            float rm = fmaxf(fmaxf(sm_amax[tid_ep], sm_amax[128 + tid_ep]),
-                             fmaxf(sm_amax[256 + tid_ep], sm_amax[384 + tid_ep]));
-            float sc = fmaxf(rm, 1.0e-10f) * (1.0f / 127.0f);
-            sm_inv[tid_ep] = __frcp_rn(sc);
             sm_meta[tid_ep] = meta_pref;
-            gst_f32(local_comb_sc_ptr + (row0 + tid_ep) * uint64_t(n_blk_l2) + tile_n, sc);
+            if (quantized) {
+                float rm = fmaxf(fmaxf(sm_amax[tid_ep], sm_amax[128 + tid_ep]),
+                                 fmaxf(sm_amax[256 + tid_ep], sm_amax[384 + tid_ep]));
+                const float amax = fmaxf(rm, 1.0e-10f);
+                // Keep both scale constants local to the epilogue. Hoisting
+                // them across the GEMM loop spills VGPRs on gfx938.
+                int mode = static_cast<int>(combine_mode);
+                asm volatile("" : "+v"(mode));
+                const bool fp8 = mode == static_cast<int>(CombineDtype::Fp8);
+                const float sc = amax * (fp8 ? 1.0f / 448.0f : 1.0f / 127.0f);
+                // Match the original INT8 fast-math order at rounding boundaries.
+                sm_inv[tid_ep] = __frcp_rn(amax) * (fp8 ? 448.0f : 127.0f);
+                gst_f32(local_comb_sc_ptr + (row0 + tid_ep) * uint64_t(n_blk_l2) + tile_n, sc);
+            } else {
+                sm_inv[tid_ep] = 0.0f;
+            }
         } else {
             sm_inv[tid_ep] = 0.0f;
             sm_meta[tid_ep] = 0u;
@@ -540,8 +680,58 @@ __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
     }
     s_bar_lgkm();
 
+    if (!quantized) {
+        // Direct BF16 writeback: 16 rows x 256 BF16 = 8192 B staged in smem_a.
+        const int half_w = tid_ep >> 5;
+        const int c16r = tid_ep & 31;
+        #pragma unroll
+        for (int mi = 0; mi < M_TILES; ++mi) {
+            if (mi * 16 + r_ep < valid_m) {
+                #pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    u32x4_t pk;
+                    #pragma unroll
+                    for (int rr = 0; rr < 4; ++rr) {
+                        const float f0 = __int_as_float(acc[mi][b * 2][rr]);
+                        const float f1 = __int_as_float(acc[mi][b * 2 + 1][rr]);
+                        pk[rr] = cvt_pk_bf16(f0, f1);
+                    }
+                    const int c16 = l2_bands[b] * 4 + cg_ep;
+                    *reinterpret_cast<u32x4_t*>(smem_a + r_ep * 512 + (c16 ^ r_ep) * 16) = pk;
+                }
+            }
+            s_bar_lgkm();
+            #pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int row_in = sub * 8 + half_w;
+                if (mi * 16 + row_in < valid_m) {
+                    const u32x4_t v = *reinterpret_cast<const u32x4_t*>(
+                        smem_a + row_in * 512 + (c16r ^ row_in) * 16);
+                    const uint32_t meta = sm_meta[mi * 16 + row_in];
+                    const int dst_r   = int(meta >> kMetaRankShift);
+                    const int dst_tok = int((meta >> kMetaTokShift) & kMetaTokMask);
+                    const int dst_k   = int(meta & kMetaKMask);
+                    const uint64_t addr = sm_peers_c[dst_r] +
+                        (uint64_t((int64_t(dst_tok) * topk + dst_k) * H + int64_t(tile_n) * 256) +
+                         uint64_t(c16r) * 8ull) * 2ull;
+                    asm volatile("global_store_dwordx4 %0, %1, off glc slc\n"
+                                 :: "v"(addr), "v"(v) : "memory");
+                }
+            }
+            if (mi < M_TILES - 1) s_bar_lgkm();
+        }
+        return;
+    }
+
     const uint32_t sp0 = __builtin_amdgcn_readfirstlane(0x0c0c0400u);
     const uint32_t sp1 = __builtin_amdgcn_readfirstlane(0x05040100u);
+    const bool is_fp8 = (combine_mode == CombineDtype::Fp8);
+    auto pack4 = [&](float f0, float f1, float f2, float f3, float inv) -> uint32_t {
+        if (!is_fp8) {
+            return pack_f32x4_to_i8x4_noclamp(f0, f1, f2, f3, inv, sp0, sp1);
+        }
+        return pack_f32x4_to_fp8_e4m3x4(f0, f1, f2, f3, inv);
+    };
     const int s_row_h = tid_ep >> 4, s_c16 = tid_ep & 15;
     const int lc0_c16 = (l2_bands[0] * 32 + cg_ep * 8) >> 4;
     const int lc1_c16 = (l2_bands[1] * 32 + cg_ep * 8) >> 4;
@@ -557,12 +747,12 @@ __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
             const float inv = sm_inv[mi * 16 + r_ep];
             #pragma unroll
             for (int b = 0; b < 2; ++b) {
-                uint32_t lo = pack_f32x4_to_i8x4_noclamp(
+                uint32_t lo = pack4(
                     __int_as_float(acc[mi][b * 2][0]), __int_as_float(acc[mi][b * 2 + 1][0]),
-                    __int_as_float(acc[mi][b * 2][1]), __int_as_float(acc[mi][b * 2 + 1][1]), inv, sp0, sp1);
-                uint32_t hi = pack_f32x4_to_i8x4_noclamp(
+                    __int_as_float(acc[mi][b * 2][1]), __int_as_float(acc[mi][b * 2 + 1][1]), inv);
+                uint32_t hi = pack4(
                     __int_as_float(acc[mi][b * 2][2]), __int_as_float(acc[mi][b * 2 + 1][2]),
-                    __int_as_float(acc[mi][b * 2][3]), __int_as_float(acc[mi][b * 2 + 1][3]), inv, sp0, sp1);
+                    __int_as_float(acc[mi][b * 2][3]), __int_as_float(acc[mi][b * 2 + 1][3]), inv);
                 const int c16 = (b == 0) ? lc0_c16 : lc1_c16;
                 const int swiz_byte = (((c16 ^ (lrow & 15)) << 1) | (lc_sub8 ^ flip8)) << 3;
                 *reinterpret_cast<uint64_t*>(smem_a + lrow * 256 + swiz_byte) =
@@ -598,8 +788,8 @@ __device__ __forceinline__ void l2_mls_256t_blk256_tile_ob(
 
 // ============================================================================
 // Dynamic 4-token-chunk 1.00-RTT Overlapped Pull (deadlock-free down to 1 CTA)
-//   - Compile-time fast path (kH > 0): 5 or 6 x 1024B chunks (H=5120 / 6144)
-//   - Generic runtime path  (kH == 0): 6-chunk (6144B) stripe-pipelined pull
+//   - Fixed H: 1024B chunks plus a 512B tail for H=1536
+//   - Generic: 6-chunk (6144B) stripe-pipelined pull
 //     supporting arbitrary H >= 256 (H % 256 == 0) with 0 scratch spill and
 //     exact 1.00-RTT for all H <= 6144.
 // ============================================================================
@@ -702,8 +892,11 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
                      : "=&v"(packed) : "v"(p_addr) : "memory");
     }
 
-    if constexpr (kH > 0) {
-        constexpr int kChunks1024 = kH / 1024;  // 5 (H=5120) or 6 (H=6144)
+    if constexpr (kH == 1536 || kH == 5120 || kH == 6144) {
+        constexpr int kChunks1024 = kH / 1024;
+        // HY4 tail: move from each lane's 16B address to row + 1024 + lane * 8.
+        const int tail_offset = 1024 - lane_id * 8;
+        uint64_t pend_tail = 0;
         bool has_pend = false;
         uint32_t pend_gblk = 0u, pend_meta = 0u;
         int pend_pool_row = 0;
@@ -712,10 +905,19 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
 
         auto store_pend = [&]() {
             if (!has_pend) return;
-            #pragma unroll
-            for (int c = 0; c < kChunks1024; ++c) {
-                const uint64_t d = pend_dst_base + uint64_t(c) * 1024ull;
-                asm volatile("global_store_dwordx4 %0, %1, off slc\n" :: "v"(d), "v"(pend_buf[c]) : "memory");
+            if constexpr (kH == 1536) {
+                // HY4 only: slc alone can shift 16 B groups on the subsequent
+                // cache-swizzled GEMM1 MLS read. Use glc for both parts of the row.
+                asm volatile("global_store_dwordx4 %0, %1, off glc slc\n"
+                             :: "v"(pend_dst_base), "v"(pend_buf[0]) : "memory");
+                asm volatile("global_store_dwordx2 %0, %1, off glc slc\n"
+                             :: "v"(pend_dst_base + tail_offset), "v"(pend_tail) : "memory");
+            } else {
+                #pragma unroll
+                for (int c = 0; c < kChunks1024; ++c) {
+                    const uint64_t d = pend_dst_base + uint64_t(c) * 1024ull;
+                    asm volatile("global_store_dwordx4 %0, %1, off slc\n" :: "v"(d), "v"(pend_buf[c]) : "memory");
+                }
             }
             if (lane_id == 0) {
                 const uint64_t sf_d = reinterpret_cast<uint64_t>(l1_a_sfrsum_ptr + pend_pool_row);
@@ -756,6 +958,11 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
                 asm volatile("global_load_dwordx4 %0, %1, off glc slc\n"
                              : "=&v"(next_buf[c]) : "v"(a) : "memory");
             }
+            uint64_t next_tail = 0;
+            if constexpr (kH == 1536) {
+                asm volatile("global_load_dwordx2 %0, %1, off glc slc\n"
+                             : "=&v"(next_tail) : "v"(src_base + tail_offset) : "memory");
+            }
             uint64_t next_sfrsum = 0ull;
             if (lane_id == 0) {
                 const uint64_t sf_a = reinterpret_cast<uint64_t>(peer + u_off.off_in_sfrsum)
@@ -770,7 +977,12 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
                              : "=&v"(nxt_packed) : "v"(np_addr) : "memory");
             }
             __builtin_amdgcn_sched_barrier(0);
-            if constexpr (kChunks1024 == 5) {
+            if constexpr (kH == 1536) {
+                asm volatile("s_waitcnt vmcnt(0)\n"
+                             : "+v"(next_buf[0]), "+v"(next_tail),
+                               "+v"(next_sfrsum), "+v"(nxt_packed) :: "memory");
+                pend_tail = next_tail;
+            } else if constexpr (kChunks1024 == 5) {
                 asm volatile("s_waitcnt vmcnt(0)\n"
                              : "+v"(next_buf[0]), "+v"(next_buf[1]), "+v"(next_buf[2]),
                                "+v"(next_buf[3]), "+v"(next_buf[4]),
@@ -981,8 +1193,9 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
     constexpr bool kGeneric = (kH == 0);
     static_assert(
         (kH == 0 && kIH == 0 && kTopk == 0) ||
-        (kH > 0 && kIH > 0 && (kTopk == 3 || kTopk == 6 || kTopk == 8)),
-        "Instantiate either specialized (kH,kIH,kTopk in {3,6,8}) or generic <0,0,0>");
+        (kH > 0 && kH != 1536 && kIH > 0 && (kTopk == 3 || kTopk == 6 || kTopk == 8)) ||
+        (kH == 1536 && kIH == 1536 && kTopk == 16),
+        "Expected a supported specialization or generic <0,0,0>");
 
     __shared__ __align__(256) char smem_a[16384];
     const int tid = int(threadIdx.x);
@@ -1091,6 +1304,7 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
                 loc->phase_args[16] = P.div_l1_pk;
                 loc->phase_args[17] = P.div_l2_pk;
                 loc->phase_args[18] = P.div_topk_pk;
+                loc->phase_args[19] = uint32_t(P.combine_mode);
             }
             __syncthreads();
 
@@ -1426,6 +1640,7 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
         const int       k2_stg        = kGeneric ? (IH >> 6) : (kIH / 64);
         const FastDivU32 div_l2       = kGeneric ? FastDivU32::unpack_u64(ld_u64_smem(&loc->phase_args[17]))
                                                  : FastDivU32{0u, 0u};
+        const auto      combine_mode  = CombineDtype(uint32_t(ld_u64_smem(&loc->phase_args[19])));
         const int8_t*   q_buf         = reinterpret_cast<const int8_t*>(ld_u64_smem(&loc->q_buf));
         const uint64_t* qs_sfrsum     = reinterpret_cast<const uint64_t*>(ld_u64_smem(&loc->qs_sfrsum));
         const uint32_t* l1_meta_ptr   = reinterpret_cast<const uint32_t*>(ld_u64_smem(&loc->l1_meta));
@@ -1489,25 +1704,25 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
             if (valid_m <= 32) {
                 l2_mls_256t_blk256_tile_ob<32, kH, kIH, kTopk>(
                     q_p, qs_p, w2_p, w2s_p, cached_peer_comb_i8, l1_meta_ptr, l_comb_sc_ptr,
-                    row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk);
+                    row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk, combine_mode);
             } else if (valid_m <= 64) {
                 l2_mls_256t_blk256_tile_ob<64, kH, kIH, kTopk>(
                     q_p, qs_p, w2_p, w2s_p, cached_peer_comb_i8, l1_meta_ptr, l_comb_sc_ptr,
-                    row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk);
+                    row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk, combine_mode);
             } else if constexpr (ENABLE_BM96) {
                 if (valid_m <= 96) {
                     l2_mls_256t_blk256_tile_ob<96, kH, kIH, kTopk>(
                         q_p, qs_p, w2_p, w2s_p, cached_peer_comb_i8, l1_meta_ptr, l_comb_sc_ptr,
-                        row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk);
+                        row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk, combine_mode);
                 } else {
                     l2_mls_256t_blk256_tile_ob<128, kH, kIH, kTopk>(
                         q_p, qs_p, w2_p, w2s_p, cached_peer_comb_i8, l1_meta_ptr, l_comb_sc_ptr,
-                        row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk);
+                        row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk, combine_mode);
                 }
             } else {
                 l2_mls_256t_blk256_tile_ob<128, kH, kIH, kTopk>(
                     q_p, qs_p, w2_p, w2s_p, cached_peer_comb_i8, l1_meta_ptr, l_comb_sc_ptr,
-                    row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk);
+                    row0, tile_n, valid_m, num_ranks, tid, warp_id, lane_id, l2_bands, smem_a, H, IH, topk, combine_mode);
             }
             ++l2_done_here;
         }
@@ -1547,57 +1762,62 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
         const float*    l_comb_sc_ptr = reinterpret_cast<const float*>(ld_u64_smem(&loc->local_comb_sc));
         uint64_t* s_peers_c = reinterpret_cast<uint64_t*>(smem_a);
         uint32_t* sm_ctl = reinterpret_cast<uint32_t*>(smem_a + 16368);
-        if (tid < num_ranks) s_peers_c[tid] = reinterpret_cast<uint64_t>(peers_c[tid]) + comb_sc_off;
-        __syncthreads();
-
-        const int half_id = tid >> 5, lane32 = tid & 31;
-        uint32_t sc_done_here = 0u;
-        while (true) {
-            if (tid == 0) {
-                sm_ctl[0] = __hip_atomic_fetch_add(&loc->hf_words[HF_SC_TICKET], 1u,
-                                                   __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            }
+        const auto combine_mode = CombineDtype(uint32_t(ld_u64_smem(&loc->phase_args[19])));
+        // BF16 has no scales. Phase 3 has already drained all peer writes
+        // through HF_L2_DONE. All modes still participate in the rank barrier.
+        if (combine_mode != CombineDtype::Bf16) {
+            if (tid < num_ranks) s_peers_c[tid] = reinterpret_cast<uint64_t>(peers_c[tid]) + comb_sc_off;
             __syncthreads();
-            const uint32_t pb = __builtin_hcu_readfirstlane(sm_ctl[0]);
-            __syncthreads();
-            if (pb >= tot_blks) break;
 
-            const uint32_t e = binsearch_epr_smem(loc->exp_blk_pref, pb, epr);
-            uint32_t ep0, ep1, ec_u, er_u;
-            ld_4_smem(loc->exp_blk_pref + e, loc->exp_blk_pref + e + 1,
-                      loc->exp_cnt + e, loc->exp_row128 + e, ep0, ep1, ec_u, er_u);
-            const uint32_t m_blk = __builtin_hcu_readfirstlane(pb - ep0);
-            const int32_t valid_m = __builtin_hcu_readfirstlane(min(128, int32_t(ec_u) - int32_t(m_blk) * 128));
-            const int32_t row0 = int32_t(er_u + m_blk * 128u);
-            for (int r = half_id; r < valid_m; r += 8) {
-                const int prow = row0 + r;
-                const uint32_t meta = l1_meta_ptr[prow];
-                const int dst_r   = int(meta >> kMetaRankShift);
-                const int dst_tok = int((meta >> kMetaTokShift) & kMetaTokMask);
-                const int dst_k   = int(meta & kMetaKMask);
-                for (int blk = lane32; blk < n_blk_l2; blk += 32) {
-                    float sc = gld_f32(l_comb_sc_ptr + int64_t(prow) * n_blk_l2 + blk);
-                    __builtin_amdgcn_sched_barrier(0);
-                    asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(sc) :: "memory");
-                    __builtin_amdgcn_sched_barrier(0);
-                    const uint64_t addr = s_peers_c[dst_r] +
-                        uint64_t((int64_t(dst_tok) * topk + dst_k) * n_blk_l2 + blk) * 4ull;
-                    asm volatile("global_store_dword %0, %1, off glc slc\n"
-                                 :: "v"(addr), "v"(sc) : "memory");
+            const int half_id = tid >> 5, lane32 = tid & 31;
+            uint32_t sc_done_here = 0u;
+            while (true) {
+                if (tid == 0) {
+                    sm_ctl[0] = __hip_atomic_fetch_add(&loc->hf_words[HF_SC_TICKET], 1u,
+                                                       __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                 }
+                __syncthreads();
+                const uint32_t pb = __builtin_hcu_readfirstlane(sm_ctl[0]);
+                __syncthreads();
+                if (pb >= tot_blks) break;
+
+                const uint32_t e = binsearch_epr_smem(loc->exp_blk_pref, pb, epr);
+                uint32_t ep0, ep1, ec_u, er_u;
+                ld_4_smem(loc->exp_blk_pref + e, loc->exp_blk_pref + e + 1,
+                          loc->exp_cnt + e, loc->exp_row128 + e, ep0, ep1, ec_u, er_u);
+                const uint32_t m_blk = __builtin_hcu_readfirstlane(pb - ep0);
+                const int32_t valid_m = __builtin_hcu_readfirstlane(min(128, int32_t(ec_u) - int32_t(m_blk) * 128));
+                const int32_t row0 = int32_t(er_u + m_blk * 128u);
+                for (int r = half_id; r < valid_m; r += 8) {
+                    const int prow = row0 + r;
+                    const uint32_t meta = l1_meta_ptr[prow];
+                    const int dst_r   = int(meta >> kMetaRankShift);
+                    const int dst_tok = int((meta >> kMetaTokShift) & kMetaTokMask);
+                    const int dst_k   = int(meta & kMetaKMask);
+                    for (int blk = lane32; blk < n_blk_l2; blk += 32) {
+                        float sc = gld_f32(l_comb_sc_ptr + int64_t(prow) * n_blk_l2 + blk);
+                        __builtin_amdgcn_sched_barrier(0);
+                        asm volatile("s_waitcnt vmcnt(0)\n" : "+v"(sc) :: "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                        const uint64_t addr = s_peers_c[dst_r] +
+                            uint64_t((int64_t(dst_tok) * topk + dst_k) * n_blk_l2 + blk) * 4ull;
+                        asm volatile("global_store_dword %0, %1, off glc slc\n"
+                                     :: "v"(addr), "v"(sc) : "memory");
+                    }
+                }
+                ++sc_done_here;
             }
-            ++sc_done_here;
-        }
-        if (sc_done_here > 0u) {
-            hf_fence_system();
-            __syncthreads();
-            if (tid == 0) {
-                __hip_atomic_fetch_add(&loc->hf_words[HF_SC_DONE], sc_done_here,
-                                       __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            if (sc_done_here > 0u) {
+                hf_fence_system();
+                __syncthreads();
+                if (tid == 0) {
+                    __hip_atomic_fetch_add(&loc->hf_words[HF_SC_DONE], sc_done_here,
+                                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                }
             }
         }
         if (sm_idx == 0u) {
-            if (tid == 0) {
+            if (combine_mode != CombineDtype::Bf16 && tid == 0) {
                 while (__hip_atomic_load(&loc->hf_words[HF_SC_DONE],
                                          __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < tot_blks) {
                     __builtin_amdgcn_s_sleep(2);
@@ -1628,6 +1848,8 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
         const uint64_t comb_sc_off = ld_u64_smem(&loc->phase_args[14]);
         const int8_t*  my_comb_i8  = reinterpret_cast<const int8_t*>(my_c_base);
         const float*   my_comb_sc  = reinterpret_cast<const float*>(my_c_base + comb_sc_off);
+        const auto     combine_mode = CombineDtype(uint32_t(ld_u64_smem(&loc->phase_args[19])));
+        const bool     is_fp8      = (combine_mode == CombineDtype::Fp8);
         const float*   topk_w      = reinterpret_cast<const float*>(ld_u64_smem(&loc->phase_args[7]));
         uint16_t*      out_y       = reinterpret_cast<uint16_t*>(ld_u64_smem(&loc->phase_args[8]));
         const int      T           = int(uint32_t(ld_u64_smem(&loc->phase_args[10])));
@@ -1671,7 +1893,9 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
                 f32x2_t acc[8];
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[i] = {0.0f, 0.0f};
-                if constexpr (kTopk == 3) {
+                if (combine_mode == CombineDtype::Bf16) {
+                    combine_topk_4x2<true>(acc, my_c_base, nullptr, topk_w, tok, topk, H, col, false);
+                } else if constexpr (kTopk == 3) {
                     constexpr int kNBlkL2 = kH / 256;
                     float scA[3], wA[3];
                     intx4 qA[3];
@@ -1689,14 +1913,7 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
                     for (int k = 0; k < 3; ++k) {
-                        const float s = scA[k] * wA[k];
-                        const f32x2_t sv = {s, s};
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const int32_t v = qA[k][j];
-                            acc[2 * j + 0] = pk_fma_f32(f32x2_t{cvt_i8_b0(v), cvt_i8_b1(v)}, sv, acc[2 * j + 0]);
-                            acc[2 * j + 1] = pk_fma_f32(f32x2_t{cvt_i8_b2(v), cvt_i8_b3(v)}, sv, acc[2 * j + 1]);
-                        }
+                        combine_accum_quant16(acc, qA[k], scA[k] * wA[k], is_fp8);
                     }
                 } else if constexpr (kTopk == 6 || kTopk == 8) {
                     constexpr int kNBlkL2 = kH / 256;
@@ -1733,14 +1950,7 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
                     for (int k = 0; k < kHalfK; ++k) {
-                        const float s = scA[k] * wA[k];
-                        const f32x2_t sv = {s, s};
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const int32_t v = qA[k][j];
-                            acc[2 * j + 0] = pk_fma_f32(f32x2_t{cvt_i8_b0(v), cvt_i8_b1(v)}, sv, acc[2 * j + 0]);
-                            acc[2 * j + 1] = pk_fma_f32(f32x2_t{cvt_i8_b2(v), cvt_i8_b3(v)}, sv, acc[2 * j + 1]);
-                        }
+                        combine_accum_quant16(acc, qA[k], scA[k] * wA[k], is_fp8);
                     }
                     if constexpr (kHalfK == 3) {
                         asm volatile("s_waitcnt vmcnt(0)\n"
@@ -1756,80 +1966,10 @@ __global__ void w4a8_mls_fused_kernel(const MlsFusedParams P)
                     __builtin_amdgcn_sched_barrier(0);
                     #pragma unroll
                     for (int k = 0; k < kHalfK; ++k) {
-                        const float s = scB[k] * wB[k];
-                        const f32x2_t sv = {s, s};
-                        #pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const int32_t v = qB[k][j];
-                            acc[2 * j + 0] = pk_fma_f32(f32x2_t{cvt_i8_b0(v), cvt_i8_b1(v)}, sv, acc[2 * j + 0]);
-                            acc[2 * j + 1] = pk_fma_f32(f32x2_t{cvt_i8_b2(v), cvt_i8_b3(v)}, sv, acc[2 * j + 1]);
-                        }
+                        combine_accum_quant16(acc, qB[k], scB[k] * wB[k], is_fp8);
                     }
                 } else {
-                    // Generic branchless 4+4 pipelined TopK-Sum supporting any topk in [1, 32] (0 spill, 0 PHI hazard).
-                    // Out-of-range lanes clamp to (topk - 1) (already L1-hot) so all loads are unconditional
-                    // and no un-waited load crosses a loop backedge.
-                    float scA[4], scB[4], wA[4], wB[4];
-                    intx4 qA[4], qB[4];
-                    const int64_t tok_k_base = int64_t(tok) * topk;
-                    const int last_k = topk - 1;
-
-                    auto load_grp = [&](int k_start, float (&sc)[4], float (&ww)[4], intx4 (&qq)[4]) {
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            const int64_t tk_i = tok_k_base + min(k_start + i, last_k);
-                            sc[i] = gld_f32(my_comb_sc + tk_i * n_blk_l2 + blk);
-                            ww[i] = gld_f32(topk_w + tk_i);
-                            qq[i] = gld_i32x4(my_comb_i8 + tk_i * H + col);
-                        }
-                    };
-                    auto acc_grp = [&](int n_cur, const float (&sc)[4], const float (&ww)[4], const intx4 (&qq)[4]) {
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            if (i < n_cur) {
-                                const float s = sc[i] * ww[i];
-                                const f32x2_t sv = {s, s};
-                                #pragma unroll
-                                for (int j = 0; j < 4; ++j) {
-                                    const int32_t v = qq[i][j];
-                                    acc[2 * j + 0] = pk_fma_f32(f32x2_t{cvt_i8_b0(v), cvt_i8_b1(v)}, sv, acc[2 * j + 0]);
-                                    acc[2 * j + 1] = pk_fma_f32(f32x2_t{cvt_i8_b2(v), cvt_i8_b3(v)}, sv, acc[2 * j + 1]);
-                                }
-                            }
-                        }
-                    };
-
-                    for (int k0 = 0; k0 < topk; k0 += 8) {
-                        const int n_a = min(4, topk - k0);
-                        const int n_b = (k0 + 4 < topk) ? min(4, topk - (k0 + 4)) : 0;
-                        if (n_b > 0) {
-                            load_grp(k0, scA, wA, qA);
-                            __builtin_amdgcn_sched_barrier(0);
-                            load_grp(k0 + 4, scB, wB, qB);
-                            __builtin_amdgcn_sched_barrier(0);
-                            asm volatile("s_waitcnt vmcnt(12)\n"
-                                         : "+v"(scA[0]), "+v"(scA[1]), "+v"(scA[2]), "+v"(scA[3]),
-                                           "+v"(wA[0]),  "+v"(wA[1]),  "+v"(wA[2]),  "+v"(wA[3]),
-                                           "+v"(qA[0]),  "+v"(qA[1]),  "+v"(qA[2]),  "+v"(qA[3]) :: "memory");
-                            __builtin_amdgcn_sched_barrier(0);
-                            acc_grp(n_a, scA, wA, qA);
-                            asm volatile("s_waitcnt vmcnt(0)\n"
-                                         : "+v"(scB[0]), "+v"(scB[1]), "+v"(scB[2]), "+v"(scB[3]),
-                                           "+v"(wB[0]),  "+v"(wB[1]),  "+v"(wB[2]),  "+v"(wB[3]),
-                                           "+v"(qB[0]),  "+v"(qB[1]),  "+v"(qB[2]),  "+v"(qB[3]) :: "memory");
-                            __builtin_amdgcn_sched_barrier(0);
-                            acc_grp(n_b, scB, wB, qB);
-                        } else {
-                            load_grp(k0, scA, wA, qA);
-                            __builtin_amdgcn_sched_barrier(0);
-                            asm volatile("s_waitcnt vmcnt(0)\n"
-                                         : "+v"(scA[0]), "+v"(scA[1]), "+v"(scA[2]), "+v"(scA[3]),
-                                           "+v"(wA[0]),  "+v"(wA[1]),  "+v"(wA[2]),  "+v"(wA[3]),
-                                           "+v"(qA[0]),  "+v"(qA[1]),  "+v"(qA[2]),  "+v"(qA[3]) :: "memory");
-                            __builtin_amdgcn_sched_barrier(0);
-                            acc_grp(n_a, scA, wA, qA);
-                        }
-                    }
+                    combine_topk_4x2<false>(acc, my_c_base, my_comb_sc, topk_w, tok, topk, H, col, is_fp8);
                 }
                 u32x4_t o0, o1;
                 #pragma unroll

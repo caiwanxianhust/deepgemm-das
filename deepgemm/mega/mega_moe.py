@@ -542,6 +542,7 @@ class SymmBuffer:
         mode: str = "w8a8",
         wfp4a8_decode: Optional[bool] = None,
         _w4a8_hang_fix_slot: bool = False,
+        combine_dtype: Optional[str] = None,
     ):
         self._w4a8_hang_fix = None
         self._w4a8_mls = None
@@ -566,6 +567,9 @@ class SymmBuffer:
                 num_ranks=group.size(),
             )
         )
+        self.combine_dtype: Optional[str] = None
+        if combine_dtype is not None and not use_w4a8_mls:
+            raise ValueError("combine_dtype is only supported for W4A8 MLS prefill")
         wfp4a8_decode_env = os.environ.get("DG_MEGA_WFP4A8_DECODE", "").strip()
         if wfp4a8_decode_env not in ("", "0", "1"):
             raise ValueError(f"DG_MEGA_WFP4A8_DECODE must be 0 or 1, got {wfp4a8_decode_env!r}")
@@ -690,8 +694,10 @@ class SymmBuffer:
         # ring + single-buffered local work pool (skipping the legacy 5.5 GB
         # local buffer and dual-workspace duplication).
         if use_w4a8_mls:
-            from ._w4a8_mls import W4A8Mls
-            self._w4a8_mls = W4A8Mls(self, _C, peer_memory_mode)
+            from ._w4a8_mls import DEFAULT_COMBINE_DTYPE, W4A8Mls
+            dtype = DEFAULT_COMBINE_DTYPE if combine_dtype is None else combine_dtype
+            self._w4a8_mls = W4A8Mls(self, _C, peer_memory_mode, dtype)
+            self.combine_dtype = self._w4a8_mls.combine_dtype
             return
 
         # 1. Compute buffer sizes
@@ -893,6 +899,7 @@ def get_symm_buffer_for_mega_moe(
     activation: str = "swiglu",
     peer_memory_mode: Optional[str] = None,
     quant_mode: Optional[str] = None,
+    combine_dtype: Optional[str] = None,
     **kwargs,
 ) -> SymmBuffer:
     """Allocate a SymmBuffer for MegaMoE.
@@ -903,6 +910,10 @@ def get_symm_buffer_for_mega_moe(
     ``quant_mode`` is the framework-facing alias of the native ``mode``
     argument.  W4A8 capacity is rounded up to 64 so the symmetric layout and
     the pooled-row upper bound stay aligned with the 64-row expert segments.
+
+    W4A8 MLS prefill accepts ``combine_dtype="fp8"`` (E4M3, the default),
+    ``"int8"`` or ``"bf16"`` for peer writeback. All ranks must agree.
+    BF16 uses twice the payload space. Decode selects its own format.
 
     For WFP4A8, all ranks must use the same capacity and launch order.
     Queue preprocessing, forward calls and graph replays on one stream per
@@ -931,6 +942,7 @@ def get_symm_buffer_for_mega_moe(
         use_fp8_dispatch=use_fp8_dispatch,
         activation=activation,
         peer_memory_mode=peer_memory_mode,
+        combine_dtype=combine_dtype,
         **kwargs,
     )
 
@@ -1618,6 +1630,7 @@ def _w4a8_mega_moe(
     l2_weights_sf: Optional[torch.Tensor],
     num_experts: Optional[int],
     num_topk: Optional[int],
+    combine_dtype: Optional[str] = None,
 ):
     """W4A8 arm of fp8_mega_moe with a small-token BM heuristic.
 
@@ -1664,6 +1677,14 @@ def _w4a8_mega_moe(
         )
     mls = getattr(sym_buffer, "_w4a8_mls", None)
     if mls is not None:
+        if combine_dtype is not None:
+            from ._w4a8_mls import normalize_combine_dtype
+            combine_dtype = normalize_combine_dtype(combine_dtype)
+            if combine_dtype != mls.combine_dtype:
+                raise ValueError(
+                    f"combine_dtype={combine_dtype!r} conflicts with SymmBuffer "
+                    f"combine_dtype={mls.combine_dtype!r}"
+                )
         if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
             raise ValueError("W4A8 MLS launch must match the buffer expert/topk configuration")
         if l1_weights.dim() == 5 and l2_weights.dim() == 5:
@@ -1684,6 +1705,12 @@ def _w4a8_mega_moe(
         raise ValueError(
             "W4A8 MLS expects 5D U1_OFFSET_BIN or 3D HIPC N32 weights from "
             "transform_weights_for_mega_moe(mode='w4a8')"
+        )
+
+    if combine_dtype is not None:
+        raise ValueError(
+            "combine_dtype is only supported for W4A8 MLS prefill; this "
+            "SymmBuffer uses the legacy W4A8 path"
         )
 
     if l1_weights.dim() == 5 or l2_weights.dim() == 5:
@@ -1888,8 +1915,12 @@ def fp8_mega_moe(
     clamp_after_silu: bool = False,
     *,
     tactic: Optional[Any] = None,
+    combine_dtype: Optional[str] = None,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
+
+    For W4A8 MLS prefill, omit ``combine_dtype`` to use the buffer's format.
+    An explicit value must match the buffer. Output remains BF16.
 
     NV-style single entry for all token counts: the C++ launcher picks
     the GEMM family and block-M from the expected tokens per expert --
@@ -1944,11 +1975,17 @@ def fp8_mega_moe(
     """
     if clamp_after_silu and mode != "w8a8":
         raise ValueError("clamp_after_silu requires W8A8 FP8 pair32 decode")
+    if combine_dtype is not None and mode != "w4a8":
+        raise ValueError(
+            "combine_dtype is only supported for W4A8 MLS prefill (mode='w4a8'), "
+            f"got mode={mode!r}"
+        )
     if mode == "w4a8":
         _w4a8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
             activation_clamp, fast_math,
             is_int8, l1_weights_sf, l2_weights_sf, num_experts, num_topk,
+            combine_dtype=combine_dtype,
         )
         return
     if mode == "wfp4a8":
