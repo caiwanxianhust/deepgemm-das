@@ -551,7 +551,9 @@ def _wfp4a8_local_config(shape, transport, decode, rank):
             raise ValueError("WFP4A8 decode requires BF8 Packed8 weights; unset DG_EXPERIMENT_WFP4A8_PACKED8=0")
         if not (
             hasattr(_C, "wfp4a8_decode_mega_moe")
-            and (topk, hidden, ih) == (6, 5120, 2304)
+            and 1 <= topk <= 32
+            and 256 <= hidden <= 16384 and hidden % 256 == 0
+            and 256 <= ih <= 8192 and ih % 256 == 0
             and 1 <= ranks <= 8 and experts % ranks == 0
             and 1 <= experts // ranks <= 128
             and 0 < capacity <= WFP4A8_DECODE_MAX_TOKENS
@@ -1440,8 +1442,18 @@ def transform_weights_for_mega_moe(
             return packed
 
         l1_packed, l2_packed = (entry[0] if isinstance(entry, tuple) else entry for entry in packed)
-        weight_shapes = (tuple(l1_packed.shape[1:]), tuple(l2_packed.shape[1:]))
-        if (weight_shapes not in (((4608, 2560), (5120, 1152)), ((4096, 3072), (6144, 1024)))
+        bf8_shape_ok = (
+            l1_packed.dim() == 3
+            and l2_packed.dim() == 3
+            and l1_packed.shape[1] % 2 == 0
+            and l2_packed.shape[1] == l1_packed.shape[2] * 2
+            and l2_packed.shape[2] * 2 == l1_packed.shape[1] // 2
+            and 256 <= l2_packed.shape[1] <= 16384
+            and l2_packed.shape[1] % 256 == 0
+            and 256 <= (l1_packed.shape[1] // 2) <= 8192
+            and (l1_packed.shape[1] // 2) % 256 == 0
+        )
+        if (not bf8_shape_ok
                 or not l1_packed.is_cuda or l2_packed.device != l1_packed.device):
             return packed
         props = torch.cuda.get_device_properties(l1_packed.device)

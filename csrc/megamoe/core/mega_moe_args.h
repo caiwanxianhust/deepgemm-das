@@ -35,6 +35,9 @@ struct MegaMoeTensorArgs {
     int32_t       num_tokens              = 0;
     int32_t       num_max_tokens_per_rank = 0;
     int32_t       input_bucket            = 0;        // Layout used by WFP4A8 preprocess
+    int32_t       num_topk                = 0;
+    int32_t       hidden                  = 0;
+    int32_t       intermediate_hidden     = 0;
     int64_t       tokens_all_ranks        = -1;       // -1 = unknown global sum
 
     float         activation_clamp        = 0.0f;
