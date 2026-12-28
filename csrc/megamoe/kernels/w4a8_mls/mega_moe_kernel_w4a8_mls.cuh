@@ -1034,7 +1034,8 @@ __device__ __forceinline__ void run_pull_dyn_1rtt(
                 const int byte_off = (pend_stripe + c) * 1024 + lane_id * 16;
                 if (byte_off < H) {
                     const uint64_t d = pend_dst_base + uint64_t(c) * 1024ull;
-                    asm volatile("global_store_dwordx4 %0, %1, off slc\n"
+                    // Match the HY4 Pull stores before GEMM1 reads the activation with MLS.
+                    asm volatile("global_store_dwordx4 %0, %1, off glc slc\n"
                                  :: "v"(d), "v"(pend_buf[c]) : "memory");
                 }
             }
