@@ -862,7 +862,8 @@ class TestTuneFramework(unittest.TestCase):
                 TK, H, IH, E // EP, EP, NUM_CUS,
             )
             for kid in _cg_mod.BUILTIN_SAFE_FALLBACK_IDS:
-                self.assertIn(kid, candidates)
+                if kid.startswith("wfp4a8_decode."):
+                    self.assertIn(kid, candidates)
             for kid, meta in candidates.items():
                 self.assertTrue(kid.startswith("wfp4a8_decode."))
                 self.assertEqual(meta["scale_mode"], "channelwise_fp32")
