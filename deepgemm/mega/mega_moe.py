@@ -2060,6 +2060,9 @@ def _wfp4a8_mega_moe(
     num_topk: Optional[int],
     tokens_all_ranks: int = -1,
     tactic: Optional[Any] = None,
+    x_bf16: Optional[torch.Tensor] = None,
+    topk_idx: Optional[torch.Tensor] = None,
+    topk_weights: Optional[torch.Tensor] = None,
 ):
     """WFP4A8 (FP4 E2M1 weights, FP8 E4M3 activations) arm of fp8_mega_moe.
 
@@ -2138,8 +2141,14 @@ def _wfp4a8_mega_moe(
         num_experts, num_topk, activation_clamp, fast_math,
     )
     if is_decode:
-        _C.wfp4a8_decode_mega_moe(*args, kernel_handle, launch_config)
+        _C.wfp4a8_decode_mega_moe(
+            *args, kernel_handle, launch_config, x_bf16, topk_idx, topk_weights,
+        )
     else:
+        if x_bf16 is not None or topk_idx is not None or topk_weights is not None:
+            raise ValueError(
+                "x_bf16/topk_idx/topk_weights fused preprocess is only supported for WFP4A8 decode"
+            )
         _C.wfp4a8_mega_moe(*args, input_bucket, kernel_handle, launch_config)
 
 
@@ -2185,6 +2194,9 @@ def fp8_mega_moe(
     *,
     tactic: Optional[Any] = None,
     combine_dtype: Optional[str] = None,
+    x_bf16: Optional[torch.Tensor] = None,
+    topk_idx: Optional[torch.Tensor] = None,
+    topk_weights: Optional[torch.Tensor] = None,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
 
@@ -2251,6 +2263,11 @@ def fp8_mega_moe(
             "combine_dtype is only supported for W4A8 MLS prefill (mode='w4a8'), "
             f"got mode={mode!r}"
         )
+    if (x_bf16 is not None or topk_idx is not None or topk_weights is not None) and mode != "wfp4a8":
+        raise ValueError(
+            "x_bf16/topk_idx/topk_weights fused preprocess is only supported for WFP4A8 decode "
+            f"(mode='wfp4a8'), got mode={mode!r}"
+        )
     if mode == "w4a8":
         _w4a8_mega_moe(
             y, l1_weights, l2_weights, sym_buffer,
@@ -2265,6 +2282,7 @@ def fp8_mega_moe(
             activation_clamp, fast_math,
             is_int8, l1_weights_sf, l2_weights_sf, num_experts, num_topk,
             tokens_all_ranks=tokens_all_ranks, tactic=tactic,
+            x_bf16=x_bf16, topk_idx=topk_idx, topk_weights=topk_weights,
         )
         return
     if mode != "w8a8":
