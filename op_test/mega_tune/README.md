@@ -3,7 +3,7 @@
 这套工具按 Token 数量为 MegaMoE 挑选内核配置。离线多卡测试将通过精度与性能门槛的结果保存到 JSON 配置表。线上推理时按表选核，找不到合适配置就回退 C++ 默认逻辑。
 
 > **当前状态说明**
-> - **WFP4A8 Decode**（gfx938，15 个候选核 + Stage-2 `overlap_threshold`/`pull_blocks` 通信轴搜索），并在 `deepgemm/mega/configs/gfx938/wfp4a8/ipc/hipc_n32_tile256_bf8/decode_phased/` 下提供实测配置表。
+> - **WFP4A8 Push Decode** 已接入 gfx938（支持 V4.1、V4.2 特化及对齐形状 Generic 兜底）。CTA 数由各 tile 固定，原 Pull 的 `overlap_threshold` 和 `pull_blocks` 已退役，支持可选 `split_k_threshold`。配置表位于 `deepgemm/mega/configs/gfx938/wfp4a8/ipc/hipc_n32_tile256_bf8/decode_phased/`。
 > - **WFP4A8 Prefill** 已接入 BM64、Packed8、NG1、FP8 回传实例。调优按固定容量隔离，未命中表时使用对应布局的 C++ 默认值。使用流程见 [Prefill 调优](#prefill)。
 > - FP8、INT8、W4A8 沿用原有路径。
 > - 如果要把其他精度接入这套调优流程，请看 [**接入指南（ADAPTATION_GUIDE.md）**](ADAPTATION_GUIDE.md)。
@@ -35,6 +35,12 @@
    - Decode 生成 Exact、Shape、DEFAULT 三级 JSON。WFP4A8 Prefill 仅生成按容量区分的 Exact 表。
 4. **验证与精简打包**：用 `inspect` 检查查表结果；确认无误后，发版时加上 `DG_MEGA_BUILD_MODE=release_pruned`，只编译配置表里用到的核，大幅减小编译时间和 `.so` 体积。
 
+WFP4A8 Decode 需要在创建 SymmBuffer 时启用。使用 `wfp4a8_decode=True` 或 `DG_MEGA_WFP4A8_DECODE=1` 前，确认 TopK/H/IH 为 6/5120/2304，EP ≤ 8，每 rank 的专家数 ≤ 128，且对齐后的 token 容量 ≤ 512。超出 Decode shape 或容量时，调用方可通过 `wfp4a8_decode=False` 创建 Prefill buffer。运行期配置缺失或失效时，dispatcher 回退到同一 Push 布局的 C++ 启发式。
+
+同一 EP 组须使用一致的 buffer 容量和调用顺序，空 rank 也须参与每次调用。一个 buffer 上的 preprocess、forward 和 graph replay 应在同一 stream 顺序执行，或用 event 建立依赖。Push 依赖 IPC 远端原子计数及常驻网格同步，共享设备上的其他 kernel 可能影响 CTA 驻留和计时。
+
+IPC 按每个专家最多接收 `EP × capacity` 个 token 预分配输入和路由元数据。E384、H5120、IH2304 下，EP4 和 EP8 的 IPC 都约为 496 MiB/rank（容量 256）或 992 MiB/rank（容量 512）。部署时按 graph 桶所需的容量分配，并重新编译扩展以使用 Push 的 buffer 布局和 tactic registry。
+
 ---
 
 ## 三、常用命令速查
@@ -47,7 +53,7 @@
 # 直接查本机设备
 python3 -m deepgemm.mega.tune inspect \
   --mode wfp4a8 --shape 6,5120,2304 --experts 384 --ep 8 \
-  --tokens 1,4,16,32,64,128,256
+  --tokens 1,4,16,32,64,128,256,512
 
 # 不探测 GPU，手动指定架构和 CU 数（跳过硬件属性查询）
 python3 -m deepgemm.mega.tune inspect \
@@ -162,7 +168,7 @@ DG_MEGA_BUILD_MODE=release_pruned python3 setup.py build_ext --inplace
 | 环境变量 | 用途 | 示例 |
 | :--- | :--- | :--- |
 | `DG_MEGA_LOG_TACTIC=1` | 打印初始化和每个档位首次选中的核，方便确认线上有没有命中表 | `DG_MEGA_LOG_TACTIC=1 python3 ...` |
-| `DG_MEGA_TACTIC` | 调试时强制指定某个核（支持完整名字、JSON 条件、或通配符） | `DG_MEGA_TACTIC="*n128x256*"` |
+| `DG_MEGA_TACTIC` | 调试时强制指定某个核（支持完整名字、JSON 条件、或通配符） | `DG_MEGA_TACTIC="*m16k128_n512x256_w8_s2_c2"` |
 | `DG_MEGA_CONFIG` | 临时指定一个外部 JSON 配置文件，不走默认目录查找 | `DG_MEGA_CONFIG=/tmp/my.json` |
 
 > 注意：跑离线调优时**不要**设置 `DG_MEGA_TACTIC` / `DG_MEGA_CONFIG`，脚本检测到后会主动报错拦住，防止污染测速数据。
