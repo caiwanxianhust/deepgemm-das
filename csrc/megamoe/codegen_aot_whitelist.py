@@ -54,9 +54,9 @@ WFP4A8_PREFILL_TRAITS = {
 
 # Built-in C++ default fallback kernel_ids that must never be pruned away in release_pruned.
 BUILTIN_SAFE_FALLBACK_IDS = (
-    "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
-    "wfp4a8_decode.m32k128_n256x256_w4_s2_c3",
-    "wfp4a8_decode.m48k128_n256x256_w4_s2_c3",
+    "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+    "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+    "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
     # WFP4A8 Prefill selects a default kernel for each input bucket.
     "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b512_fp8",
     "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b1024_fp8",
