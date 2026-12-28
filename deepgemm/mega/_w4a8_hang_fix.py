@@ -26,21 +26,12 @@ import torch.distributed as dist
 
 class W4A8HangFix:
     def __init__(self, owner, native):
-        if not hasattr(native, "w4a8_mega_moe_hang_fix"):
+        self.generic = owner._w4a8_generic
+        binding = ("w4a8_mega_moe_hang_fix_generic" if self.generic
+                   else "w4a8_mega_moe_hang_fix")
+        self.launch_native = getattr(native, binding, None)
+        if self.launch_native is None:
             raise RuntimeError("W4A8_HANG_FIX needs a rebuilt MegaMoE extension")
-        ranks = owner.group.size()
-        shape = (owner.hidden, owner.intermediate_hidden, owner.num_topk)
-        v41 = shape == (5120, 2304, 6) and (
-            (ranks == 4 and owner.num_experts == ranks * 48) or
-            (ranks == 8 and owner.num_experts in (ranks * 48, ranks * 52, ranks * 56)) or
-            (ranks == 16 and owner.num_experts == 384))
-        v42 = (shape == (6144, 2048, 8) and ranks == 16 and
-               owner.num_experts in (ranks * 16, ranks * 17))
-        if not (v41 or v42):
-            raise ValueError(
-                "W4A8_HANG_FIX supports H5120/IH2304/topk6 with EP4 48, "
-                "EP8 48, 52, or 56, or EP16 24 experts/rank, and "
-                "H6144/IH2048/topk8 with EP16 16 or 17 experts/rank")
         use_fabric = owner.handle.peer_memory_mode == "fabric"
         allocate_buffer = (native.allocate_hip_fabric_buffer if use_fabric
                            else native.allocate_hip_ipc_buffer)
@@ -96,7 +87,7 @@ class W4A8HangFix:
             target.buffer, target.local_buffer, control["tensor"], self.epoch,
             owner.group.size(), owner.num_max_tokens_per_rank,
             owner.num_experts // owner.group.size(), owner.num_topk,
-            owner.hidden, owner.intermediate_hidden)
+            owner.hidden, owner.intermediate_hidden, self.generic)
         self.pending = slot
         return target
 
@@ -113,7 +104,7 @@ class W4A8HangFix:
         slot = self.pending
         target = owner if slot == 0 else self.alternate
         control = self.controls[slot]
-        self.native.w4a8_mega_moe_hang_fix(
+        self.launch_native(
             y, w1, w2, sf1_div16, sf2_div16, target.buffer, target.local_buffer,
             control["tensor"], control["words"], self.epoch, owner.group.rank(),
             owner.group.size(), owner.num_max_tokens_per_rank, owner.num_topk,

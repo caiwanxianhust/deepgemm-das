@@ -20,7 +20,7 @@ namespace deep_gemm::mega::w4a8 {
 // group_idx = n_blk. ih = N/2. sf_stride = N/512.
 template <int BLOCK_M = 64, int BLOCK_N = 512, int BLOCK_K = 64,
           int WARP_N = 32, int NUM_WARPS = 4, int PIPE_STAGE = 2,
-          int N_WAVES_PIN = 4>
+          int N_WAVES_PIN = 4, bool kConservativePipeline = false>
 __forceinline__ __device__ void gemm_w4a8_bm64_oneshot_silu_quant(
     const int8_t* __restrict__ matrixA,
     const int8_t* __restrict__ matrixB,
@@ -100,8 +100,11 @@ __forceinline__ __device__ void gemm_w4a8_bm64_oneshot_silu_quant(
     constexpr int GROUP_N = 1;
     constexpr int GROUP_K = 1;
     constexpr int kAIssueLimit = 0;
-    constexpr bool kAWarBarrier = false;
-    if constexpr ((DG_W4A8_L1_OPT & 2) != 0) {
+    // Keep the A LDS lifetime explicit on the generic runtime-shape path.
+    constexpr bool kAWarBarrier = kConservativePipeline;
+    constexpr bool wide_a = !kConservativePipeline && (DG_W4A8_L1_OPT & 1) != 0;
+    constexpr bool prefetch_b = !kConservativePipeline && (DG_W4A8_RUNTIME_OPT & 16) != 0;
+    if constexpr (!kConservativePipeline && (DG_W4A8_L1_OPT & 2) != 0) {
         l1_experiment::gemm_bm64(g_input,g_qweight,input_lds,valid_m,size_k,size_n,warp_id,C_reg);
     } else {
     gemm_nt_marlin_prefill_w4a8<
@@ -110,7 +113,7 @@ __forceinline__ __device__ void gemm_w4a8_bm64_oneshot_silu_quant(
         WARP_M, WARP_N, WARP_K,
         STAGES, GROUP_N, GROUP_K, SIZE_K,
         Element, scalar_t, N_LOOP_NUM, DIRECT_DWORDX4, /*SPLIT_K=*/1,
-        kAIssueLimit, kAWarBarrier, NoKBoundary, ((DG_W4A8_L1_OPT & 1) != 0), ((DG_W4A8_RUNTIME_OPT & 16) != 0)>(
+        kAIssueLimit, kAWarBarrier, NoKBoundary, wide_a, prefetch_b>(
             g_input, g_qweight, input_lds, qweight_lds,
             g_input_scale, g_weight_scale,
             valid_m, A_reg, B_reg, C_reg, warp_n_id,

@@ -169,6 +169,9 @@ def _detect_w4a8_path(sym_buffer, hidden: int, ih: int):
     """Return (path_label, l1_quant_group_size) for the active W4A8 runtime path."""
     if getattr(sym_buffer, "_w4a8_mls", None) is not None:
         return "W4A8_MLS", 256
+    if getattr(sym_buffer, "_w4a8_generic", False):
+        label = "W4A8_GENERIC_HANG_FIX" if sym_buffer._w4a8_hang_fix is not None else "W4A8_GENERIC"
+        return label, 256
     if getattr(sym_buffer, "_w4a8_hang_fix", None) is not None:
         v42 = (hidden, ih) == (6144, 2048)
         default_ng = 1 if v42 else 3

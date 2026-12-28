@@ -17,6 +17,7 @@ The implementation follows the SM90 MegaMoE single-kernel flow, with:
 
 import math
 import os
+from pathlib import Path
 import weakref
 import torch
 import torch.distributed as dist
@@ -135,6 +136,53 @@ def _require_fabric_support() -> None:
             "fabric peer-memory support. Rebuild and reinstall the wheel; "
             "the installed _C extension has no fabric buffer bindings."
         )
+
+
+def _get_kfd_hive_id(pci_bus_id: str) -> int:
+    topology = Path("/sys/class/kfd/kfd/topology/nodes")
+    for path in topology.glob("*/properties"):
+        properties = dict(line.split(maxsplit=1) for line in path.read_text().splitlines() if line)
+        if properties.get("gfx_target_version", "0") == "0":
+            continue
+        location = int(properties["location_id"])
+        bdf = (f"{int(properties['domain']):04x}:{location >> 8:02x}:"
+               f"{(location >> 3) & 0x1f:02x}.{location & 7}")
+        if bdf == pci_bus_id:
+            return int(properties["hive_id"])
+    raise RuntimeError(f"no HCU at PCI {pci_bus_id} in {topology}")
+
+
+def _validate_w4a8_ipc_hive(group: dist.ProcessGroup) -> None:
+    pci_bus_id, hive_id, error = "unknown", None, None
+    try:
+        if not hasattr(_C, "get_hip_device_pci_bus_id"):
+            raise RuntimeError("rebuild the MegaMoE extension to enable the hive check")
+        pci_bus_id = _C.get_hip_device_pci_bus_id().lower()
+        hive_id = _get_kfd_hive_id(pci_bus_id)
+        if hive_id <= 0:
+            error = "KFD reports no HSL hive"
+    except (OSError, KeyError, RuntimeError, ValueError) as exc:
+        error = str(exc)
+
+    # Share lookup failures before any rank starts exchanging IPC handles.
+    peers = [None] * group.size()
+    dist.all_gather_object(peers, (pci_bus_id, hive_id, error), group)
+    if any(error is not None for _, _, error in peers):
+        reason = "Could not verify HSL hive membership for every EP rank"
+    elif len({hive for _, hive, _ in peers}) != 1:
+        reason = "Cross-hive HIP IPC can stall the rank barrier during remote atomics"
+    else:
+        return
+
+    details = ", ".join(
+        f"EP rank {rank} PCI {pci} hive_id={hive if hive is not None else 'unknown'}"
+        + (f" ({error})" if error is not None else "")
+        for rank, (pci, hive, error) in enumerate(peers)
+    )
+    raise RuntimeError(
+        "W4A8 MegaMoE HIP IPC requires all EP ranks to use HCU devices in the same HSL hive. "
+        f"{reason}. {details}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -646,14 +694,12 @@ class SymmBuffer:
                         "W4A8 MegaMoE is not in this build. Rebuild without "
                         "DG_MEGA_BUILD_W4A8=0."
                     )
-            if not use_w4a8_mls:
-                supported = (hidden, intermediate_hidden) in ((5120, 2304), (6144, 2048))
-                if not supported:
-                    raise ValueError(
-                        f"{mode.upper()} MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
-                        "and (hidden=6144, intermediate_hidden=2048), got "
-                        f"{hidden}/{intermediate_hidden}"
-                    )
+            if mode == "wfp4a8" and (hidden, intermediate_hidden) not in ((5120, 2304), (6144, 2048)):
+                raise ValueError(
+                    "WFP4A8 MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
+                    "and (hidden=6144, intermediate_hidden=2048), got "
+                    f"{hidden}/{intermediate_hidden}"
+                )
 
         self.mode = mode
         # Framework-side W4A8/WFP4A8 entry points read ``quant_mode`` on the buffer.
@@ -699,6 +745,20 @@ class SymmBuffer:
             self._w4a8_mls = W4A8Mls(self, _C, peer_memory_mode, dtype)
             self.combine_dtype = self._w4a8_mls.combine_dtype
             return
+
+        use_w4a8_hang_fix = False
+        self._w4a8_generic = False
+        if mode == "w4a8" and not _w4a8_hang_fix_slot:
+            num_ranks = group.size()
+            use_w4a8_hang_fix = w4a8_hang_fix_enabled_for_config(
+                num_experts, num_topk, hidden, intermediate_hidden, num_ranks,
+            )
+            self._w4a8_generic = _C.w4a8_uses_generic(
+                num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                hidden, intermediate_hidden, use_w4a8_hang_fix,
+            )
+            if self._w4a8_generic and not use_fabric and num_ranks > 1:
+                _validate_w4a8_ipc_hive(group)
 
         # 1. Compute buffer sizes
         #    ipc_bytes: uncached for P2P regions
@@ -822,20 +882,9 @@ class SymmBuffer:
             self.l1_output = None
             self.l2_output = None
 
-        # Capture the hang-fix scheduler selection once per buffer; never switch
-        # workspace lifetime in the middle of a run. Default is enabled (auto)
-        # for all supported configs (set W4A8_HANG_FIX=0 to disable). Internal
-        # slots use the unchanged allocator.
-        if mode == "w4a8" and not _w4a8_hang_fix_slot:
-            if w4a8_hang_fix_enabled_for_config(
-                num_experts=num_experts,
-                num_topk=num_topk,
-                hidden=hidden,
-                intermediate_hidden=intermediate_hidden,
-                num_ranks=group.size(),
-            ):
-                from ._w4a8_hang_fix import W4A8HangFix
-                self._w4a8_hang_fix = W4A8HangFix(self, _C)
+        if use_w4a8_hang_fix:
+            from ._w4a8_hang_fix import W4A8HangFix
+            self._w4a8_hang_fix = W4A8HangFix(self, _C)
 
     def destroy(self):
         mls = getattr(self, "_w4a8_mls", None)
@@ -1643,6 +1692,8 @@ def _w4a8_mega_moe(
     actual local T<=96 (including zero); otherwise BM64. Buffer capacity
     does not affect this choice. W4A8_BM=16/32/64 overrides the heuristic;
     16/32 support this H/IH/topk with grid=64/dispatch=2 and per-token scales.
+    Other shapes with H and IH divisible by 512 use generic BM64 with
+    256-channel activation scale groups and capacity divisible by four.
     Grid, NGROUP and pre-pull overrides apply only to BM64. W4A8_L1_LAYOUT
     defaults to tile256 (all BMs); plain is also supported for BM16/32 and
     requires weights AND scales from transform_weights_for_mega_moe(tile256=False).
@@ -1726,10 +1777,14 @@ def _w4a8_mega_moe(
             "transform_weights_for_mega_moe(mode='w4a8')"
         )
 
+    if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
+        raise ValueError("W4A8 launch must match the buffer expert/topk configuration")
+    if (y.dim() != 2 or y.size(1) != sym_buffer.hidden or
+            l2_weights.size(2) * 2 != sym_buffer.intermediate_hidden):
+        raise ValueError("W4A8 launch dimensions must match the buffer hidden/intermediate sizes")
+
     hang_fix = getattr(sym_buffer, "_w4a8_hang_fix", None)
     if hang_fix is not None:
-        if num_experts != sym_buffer.num_experts or num_topk != sym_buffer.num_topk:
-            raise ValueError("W4A8_HANG_FIX launch must match the buffer expert/topk configuration")
         hang_fix.launch(y, l1_weights, l2_weights,
                         _w4a8_sf_div16(l1_weights_sf), _w4a8_sf_div16(l2_weights_sf),
                         activation_clamp, fast_math)
