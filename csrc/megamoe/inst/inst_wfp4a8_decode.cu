@@ -100,6 +100,10 @@ struct Wfp4a8DecodeWrapper {
             TORCH_CHECK(smem_bytes <= 32768,
                         "wfp4a8_decode 2 CTA/CU x 8 waves requires <= 32 KiB dynamic LDS, got ",
                         smem_bytes);
+        } else if constexpr (Tile::kCTAsPerCU == 4) {
+            TORCH_CHECK(smem_bytes <= 16384,
+                        "wfp4a8_decode 4 CTA/CU requires <= 16 KiB dynamic LDS, got ",
+                        smem_bytes);
         }
     }
 
@@ -150,6 +154,11 @@ struct Wfp4a8DecodeWrapper {
                 static_cast<uint32_t>(args.hidden) > wfp4a8::kWfp4a8DecodeMaxHidden ||
                 (static_cast<uint32_t>(args.hidden) % Tile::kL2BN != 0u)) {
                 return false;
+            }
+            if constexpr (Tile::kCTAsPerCU >= 4) {
+                if (args.hidden > 6144) {
+                    return false;
+                }
             }
             if (args.intermediate_hidden < 256 ||
                 static_cast<uint32_t>(args.intermediate_hidden) > wfp4a8::kWfp4a8DecodeMaxIH ||

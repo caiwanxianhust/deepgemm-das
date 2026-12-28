@@ -146,6 +146,8 @@ def _select_constraint_aware_fallbacks(
 
 def _build_init_policy_rules(
     contract_scores_by_tokens: Dict[int, Dict[Tuple[str, str], float]],
+    scale_mode: Optional[str] = None,
+    include_tested_tokens: bool = False,
 ) -> List[Dict[str, Any]]:
     """Collapse per-token winning (weight_layout, buffer_layout) into ordered
     max_tokens_per_rank crossover rules for init_policy_CU{cu}.json."""
@@ -166,12 +168,19 @@ def _build_init_policy_rules(
     for idx, (tok, wl, bl) in enumerate(winners):
         if rules and rules[-1]["weight_layout"] == wl and rules[-1]["buffer_layout"] == bl:
             rules[-1]["max_tokens_per_rank"] = tok if idx < len(winners) - 1 else None
+            if include_tested_tokens:
+                rules[-1]["tested_tokens_per_rank"].append(tok)
         else:
-            rules.append({
+            rule: Dict[str, Any] = {
                 "max_tokens_per_rank": tok if idx < len(winners) - 1 else None,
                 "weight_layout": wl,
                 "buffer_layout": bl,
-            })
+            }
+            if scale_mode:
+                rule["scale_mode"] = scale_mode
+            if include_tested_tokens:
+                rule["tested_tokens_per_rank"] = [tok]
+            rules.append(rule)
     if rules:
         rules[-1]["max_tokens_per_rank"] = None
     return rules
@@ -652,15 +661,17 @@ def aggregate_csv(
         written_paths.append(default_path)
 
     # Cross-contract init_policy_CU{cu}.json generation (Tier 1) whenever multiple
-    # (weight_layout, buffer_layout) contracts were benchmarked for the same (arch, cu, qmode, transport).
+    # (weight_layout, buffer_layout) contracts were benchmarked for the same (arch, cu, qmode, transport)
+    # — including unified WFP4A8 Decode (decode_phased) vs Prefill (wfp4a8_prefill) crossover.
     policy_scores: Dict[Tuple[Any, ...], Dict[str, Dict[int, Dict[Tuple[str, str], float]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(dict))
     )
+    policy_prefill_exact: Dict[Tuple[Any, ...], Dict[str, Dict[int, float]]] = defaultdict(
+        lambda: defaultdict(dict)
+    )
     policy_contracts_seen: Dict[Tuple[Any, ...], set] = defaultdict(set)
     for r in rows_ok:
-        # BM64 prefill is explicitly selected at buffer creation. Its tables
-        # must never change another phase's initialization policy.
-        if r["kernel_id"] == CPP_HEURISTIC_ID or r["buffer_layout"] == "wfp4a8_prefill":
+        if r["kernel_id"] == CPP_HEURISTIC_ID:
             continue
         pkey = (r["arch"], int(r["num_cus"]), r["quant_mode"], r["transport"])
         skey_str = f"TK{int(r['num_topk'])}_H{int(r['hidden'])}_IH{int(r['intermediate_hidden'])}"
@@ -668,9 +679,24 @@ def aggregate_csv(
         c_pair = (r["weight_layout"], r["buffer_layout"])
         policy_contracts_seen[pkey].add(c_pair)
         score = float(r["score_ms"])
+        if r["buffer_layout"] == "wfp4a8_prefill" and r.get("capacity"):
+            cap_val = int(r["capacity"])
+            aligned_tok = ((tok + 63) // 64) * 64
+            if cap_val == aligned_tok:
+                prev_ex = policy_prefill_exact[pkey][skey_str].get(tok)
+                if prev_ex is None or score < prev_ex:
+                    policy_prefill_exact[pkey][skey_str][tok] = score
         prev = policy_scores[pkey][skey_str][tok].get(c_pair)
         if prev is None or score < prev:
             policy_scores[pkey][skey_str][tok][c_pair] = score
+
+    # Prefer exact-capacity prefill measurements over oversized long-lived buffers on overlap tokens.
+    for pkey, shapes_map in policy_prefill_exact.items():
+        for skey_str, tok_exact in shapes_map.items():
+            for tok, exact_score in tok_exact.items():
+                for c_pair in list(policy_scores[pkey][skey_str][tok].keys()):
+                    if c_pair[1] == "wfp4a8_prefill":
+                        policy_scores[pkey][skey_str][tok][c_pair] = exact_score
 
     for pkey, contracts_set in sorted(policy_contracts_seen.items()):
         if len(contracts_set) < 2:
@@ -680,10 +706,27 @@ def aggregate_csv(
         policy_dir.mkdir(parents=True, exist_ok=True)
         policy_path = policy_dir / f"init_policy_CU{num_cus}.json"
         shape_policies: Dict[str, Any] = {}
+        scale_mode = "channelwise_fp32" if qmode == "wfp4a8" else None
         for skey_str, tok_map in sorted(policy_scores[pkey].items()):
-            rules = _build_init_policy_rules(tok_map)
+            rules = _build_init_policy_rules(
+                tok_map,
+                scale_mode=scale_mode,
+                include_tested_tokens=(qmode == "wfp4a8"),
+            )
             if rules:
                 shape_policies[skey_str] = {"rules": rules}
+                if qmode == "wfp4a8":
+                    md_lines.append(f"## WFP4A8 Phase Crossover `{skey_str}` (`{arch}`, CU{num_cus})\n")
+                    md_lines.append("| Tokens | Decode (us) | Prefill (us) | Winner |")
+                    md_lines.append("| ---: | ---: | ---: | :--- |")
+                    for tok in sorted(tok_map.keys()):
+                        dec_s = next((v for (_, b), v in tok_map[tok].items() if b == "decode_phased"), None)
+                        pre_s = next((v for (_, b), v in tok_map[tok].items() if b == "wfp4a8_prefill"), None)
+                        win_bl = min(tok_map[tok].items(), key=lambda kv: (kv[1], kv[0]))[0][1]
+                        d_str = f"{dec_s * 1e3:.2f}" if dec_s is not None else "-"
+                        p_str = f"{pre_s * 1e3:.2f}" if pre_s is not None else "-"
+                        md_lines.append(f"| {tok} | {d_str} | {p_str} | `{win_bl}` |")
+                    md_lines.append("")
         if shape_policies:
             pol_payload = {
                 "schema_version": 2,

@@ -35,7 +35,7 @@
    - Decode 生成 Exact、Shape、DEFAULT 三级 JSON。WFP4A8 Prefill 仅生成按容量区分的 Exact 表。
 4. **验证与精简打包**：用 `inspect` 检查查表结果；确认无误后，发版时加上 `DG_MEGA_BUILD_MODE=release_pruned`，只编译配置表里用到的核，大幅减小编译时间和 `.so` 体积。
 
-WFP4A8 Decode 需要在创建 SymmBuffer 时启用。使用 `wfp4a8_decode=True` 或 `DG_MEGA_WFP4A8_DECODE=1` 前，确认 TopK/H/IH 为 6/5120/2304，EP ≤ 8，每 rank 的专家数 ≤ 128，且对齐后的 token 容量 ≤ 512。超出 Decode shape 或容量时，调用方可通过 `wfp4a8_decode=False` 创建 Prefill buffer。运行期配置缺失或失效时，dispatcher 回退到同一 Push 布局的 C++ 启发式。
+WFP4A8 支持通过 `init_policy_CU<cu>.json` / `init_policy.json` 自动在 Push Decode（V4.1、V4.2 及 `H/IH % 256 == 0, 1 <= TopK <= 32` 通用对齐形状，EP ≤ 8，epr ≤ 128，容量 ≤ 512）与 BM64 Prefill 之间按容量切换；也可通过 `wfp4a8_decode=True/False` 或 `DG_MEGA_WFP4A8_DECODE=1/0/auto` 显式覆盖。使用 `cases/wfp4a8_unified_cases.yml`（`buffer_layout: auto`）可一次调优全 Token 区间（1..8192）并自动产出 Decode/Prefill 全部配置表与切换阈值。超出 Decode shape 或容量时，调用方可通过 `wfp4a8_decode=False` 创建 Prefill buffer。运行期配置缺失或失效时，dispatcher 回退到同一 Push 布局的 C++ 启发式。
 
 同一 EP 组须使用一致的 buffer 容量和调用顺序，空 rank 也须参与每次调用。一个 buffer 上的 preprocess、forward 和 graph replay 应在同一 stream 顺序执行，或用 event 建立依赖。Push 依赖 IPC 远端原子计数及常驻网格同步，共享设备上的其他 kernel 可能影响 CTA 驻留和计时。
 

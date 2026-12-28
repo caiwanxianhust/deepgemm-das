@@ -206,22 +206,39 @@ class TestTuneFramework(unittest.TestCase):
             self.assertEqual(contract.weight_layout, "hipc_n32_tile256_bf8")
             self.assertEqual(contract.buffer_layout, "decode_phased")
             self.assertEqual(contract.scale_mode, "channelwise_fp32")
-        with self.assertRaisesRegex(ValueError, "No WFP4A8 init policy"):
-            resolve_init_contract(**policy_args, num_max_tokens_per_rank=513)
+        # Above Decode cutoff, init_policy.json automatically selects wfp4a8_prefill.
+        auto_pre = resolve_init_contract(**policy_args, num_max_tokens_per_rank=513)
+        self.assertEqual(auto_pre.buffer_layout, "wfp4a8_prefill")
+        self.assertEqual(auto_pre.weight_layout, "hipc_n32_tile256_bf8")
+        self.assertEqual(auto_pre.scale_mode, "channelwise_fp32")
+        # Explicit phase overrides remain strict.
+        self.assertEqual(
+            resolve_init_contract(**policy_args, num_max_tokens_per_rank=64, decode=False).buffer_layout,
+            "wfp4a8_prefill",
+        )
+        with self.assertRaisesRegex(ValueError, "exceeding hardware decode limit"):
+            resolve_init_contract(**policy_args, num_max_tokens_per_rank=513, decode=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = root / policy_file.relative_to(config_root)
             path.parent.mkdir(parents=True)
-            rules.append({
-                "max_tokens_per_rank": None, "weight_layout": "prefill_test_layout",
-                "buffer_layout": "unified_full", "scale_mode": "prefill_test_scale",
-            })
+            rules[:] = [
+                {
+                    "max_tokens_per_rank": 128, "weight_layout": "hipc_n32_tile256_bf8",
+                    "buffer_layout": "decode_phased", "scale_mode": "channelwise_fp32",
+                },
+                {
+                    "max_tokens_per_rank": None, "weight_layout": "prefill_test_layout",
+                    "buffer_layout": "wfp4a8_prefill", "scale_mode": "prefill_test_scale",
+                },
+            ]
             path.write_text(json.dumps(data), encoding="utf-8")
             self.assertEqual(
-                resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=256).buffer_layout,
+                resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=128).buffer_layout,
                 "decode_phased",
             )
-            prefill = resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=513)
+            prefill = resolve_init_contract(**policy_args, config_root=root, num_max_tokens_per_rank=256)
+            self.assertEqual(prefill.buffer_layout, "wfp4a8_prefill")
             self.assertEqual(prefill.weight_layout, "prefill_test_layout")
             self.assertEqual(prefill.scale_mode, "prefill_test_scale")
 
@@ -999,6 +1016,11 @@ class TestTuneFramework(unittest.TestCase):
         )
         kid = "wfp4a8_decode.m16k128_n128x128_w4_s2_c4"  # grid = 72 * 4 = 288
         self.assertTrue(disp._launch_is_supported(kid, {"grid_size": 288, "ctas_per_cu": 4}))
+        self.assertTrue(disp._launch_is_supported(kid, {"split_k_threshold": -1}))
+        self.assertTrue(disp._launch_is_supported(kid, {"split_k_threshold": 0}))
+        self.assertTrue(disp._launch_is_supported(kid, {"split_k_threshold": 144}))
+        self.assertFalse(disp._launch_is_supported(kid, {"split_k_threshold": -2}))
+        self.assertFalse(disp._launch_is_supported(kid, {"split_k_threshold": True}))
         self.assertFalse(disp._launch_is_supported(kid, {"overlap_threshold": 256, "pull_blocks": 48}))
         self.assertFalse(disp._launch_is_supported(kid, {"pull_blocks": 288}))
         self.assertFalse(disp._launch_is_supported(kid, {"pull_blocks": -1}))
@@ -1051,6 +1073,82 @@ class TestTuneFramework(unittest.TestCase):
             self.assertEqual(doc["buckets"]["2.0"]["mode"], "cpp_fallback")
             self.assertEqual(doc["buckets"]["1.0"]["kernel_id"], kid)
 
+
+    def test_wfp4a8_unified_expand_and_crossover_policy(self):
+        import driver as tune_driver
+
+        cfg = {"quant_mode": "wfp4a8", "buffer_layout": "auto", "transport": "ipc"}
+        cases = [{
+            "name": "v41_ep8_unified",
+            "num_experts": E, "num_ranks": EP, "num_topk": TK, "hidden": H, "intermediate_hidden": IH,
+            "prefill_min_tokens": 256,
+            "tokens": [1, 16, 128, 256, 512, 1024],
+        }]
+        expanded = tune_driver.expand_unified_cases(cfg, cases)
+        self.assertEqual(expanded[0]["buffer_layout"], "decode_phased")
+        self.assertEqual(expanded[0]["tokens"], [1, 16, 128, 256, 512])
+        pre_cases = [c for c in expanded if c["buffer_layout"] == "wfp4a8_prefill"]
+        self.assertEqual([c["capacity"] for c in pre_cases], [256, 512, 1024])
+        self.assertEqual(pre_cases[-1]["tokens"], [256, 512, 1024])
+
+        # Unified CSV with both decode_phased and wfp4a8_prefill emits both tables + crossover init_policy_CU72.json
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            csv_p = td / "unified.csv"
+            cfg_root = td / "configs"
+            rep_md = td / "report.md"
+            k_dec = "wfp4a8_decode.m16k128_n512x256_w8_s2_c2"
+            k_pre = "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b512_fp8"
+            with csv_p.open("w", encoding="utf-8", newline="") as f:
+                w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+                w.writeheader()
+                # Decode wins at T=128 (0.40ms), loses to Prefill at T=256 (0.75ms vs 0.60ms) and T=512 (1.30ms vs 0.78ms)
+                for tok, dec_ms in ((128, 0.40), (256, 0.75), (512, 1.30)):
+                    epe = round(tok * EP * TK / E, 6)
+                    for kid, sc in (("__cpp_heuristic__", dec_ms + 0.05), (k_dec, dec_ms)):
+                        w.writerow({
+                            "case_name": "u__decode", "arch": ARCH, "num_cus": NUM_CUS,
+                            "quant_mode": "wfp4a8", "transport": "ipc",
+                            "weight_layout": "hipc_n32_tile256_bf8", "buffer_layout": "decode_phased",
+                            "num_experts": E, "num_ranks": EP, "num_topk": TK, "hidden": H,
+                            "intermediate_hidden": IH, "tokens": tok, "expected_tokens_per_expert": epe,
+                            "kernel_id": kid, "launch_json": "{}", "stage": 1, "status": "OK",
+                            "cos_sim": 0.9999, "rel_l2": 0.005, "med_balanced_ms": sc, "med_skew_ms": sc,
+                            "score_ms": sc, "num_regs": 160, "spill_bytes": 0, "max_occ_per_cu": 2,
+                        })
+                for tok, cap, pre_ms in ((256, 256, 0.60), (512, 512, 0.78)):
+                    epe = round(tok * EP * TK / E, 6)
+                    for kid, sc in (("__cpp_heuristic__", pre_ms + 0.05), (k_pre, pre_ms)):
+                        w.writerow({
+                            "case_name": f"u__prefill_cap{cap}", "arch": ARCH, "num_cus": NUM_CUS,
+                            "quant_mode": "wfp4a8", "transport": "ipc",
+                            "weight_layout": "hipc_n32_tile256_bf8", "buffer_layout": "wfp4a8_prefill",
+                            "num_experts": E, "num_ranks": EP, "num_topk": TK, "hidden": H,
+                            "intermediate_hidden": IH, "tokens": tok, "expected_tokens_per_expert": epe,
+                            "kernel_id": kid, "launch_json": "{}", "stage": 1, "status": "OK",
+                            "cos_sim": 0.9999, "rel_l2": 0.005, "med_balanced_ms": sc, "med_skew_ms": sc,
+                            "score_ms": sc, "num_regs": 170, "spill_bytes": 0, "max_occ_per_cu": 2,
+                            "capacity": cap, "input_bucket": 512, "return_format": "fp8", "l1_ngroup": 1,
+                        })
+            aggregate_csv(csv_p, cfg_root, require_baseline=True, report_path=rep_md)
+            pol_path = cfg_root / ARCH / "wfp4a8" / "ipc" / f"init_policy_CU{NUM_CUS}.json"
+            self.assertTrue(pol_path.is_file())
+            pol = json.loads(pol_path.read_text(encoding="utf-8"))
+            rules = pol["shape_policies"][f"TK{TK}_H{H}_IH{IH}"]["rules"]
+            self.assertEqual(len(rules), 2)
+            self.assertEqual(rules[0]["buffer_layout"], "decode_phased")
+            self.assertEqual(rules[0]["max_tokens_per_rank"], 128)
+            self.assertEqual(rules[1]["buffer_layout"], "wfp4a8_prefill")
+            self.assertIsNone(rules[1]["max_tokens_per_rank"])
+            self.assertEqual(
+                resolve_init_contract("wfp4a8", "ipc", ARCH, NUM_CUS, TK, H, IH, 128, config_root=cfg_root).buffer_layout,
+                "decode_phased",
+            )
+            self.assertEqual(
+                resolve_init_contract("wfp4a8", "ipc", ARCH, NUM_CUS, TK, H, IH, 256, config_root=cfg_root).buffer_layout,
+                "wfp4a8_prefill",
+            )
+            self.assertIn("WFP4A8 Phase Crossover", rep_md.read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -281,11 +281,16 @@ def _validate_or_write_run_meta(
         action = "--resume" if resume else "appending to existing CSV"
         # --force-resume can waive provenance checks, but changing the CSV
         # column layout mid-file would silently lose the Prefill context.
-        if "buffer_layout" in run_meta:
+        with csv_path.open("r", encoding="utf-8", newline="") as f:
+            existing_header = next(csv.reader(f), None)
+        if case_name is None and "buffer_layout" in run_meta:
             fields = CSV_FIELDS if run_meta["buffer_layout"] == WFP4A8_PREFILL else BASE_CSV_FIELDS
-            with csv_path.open("r", encoding="utf-8", newline="") as f:
-                if next(csv.reader(f), None) != fields:
-                    raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
+            if existing_header != fields:
+                raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
+        elif existing_header == BASE_CSV_FIELDS and run_meta.get("buffer_layout") == WFP4A8_PREFILL:
+            raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
+        elif existing_header not in (CSV_FIELDS, BASE_CSV_FIELDS):
+            raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
         if not meta_path.is_file():
             if not force_resume:
                 raise RuntimeError(
@@ -299,7 +304,12 @@ def _validate_or_write_run_meta(
             cases = existing.get("prefill_cases", {})
             if case_name in cases and cases[case_name] != case_meta:
                 mismatches.append(f"prefill contract changed for case {case_name!r}")
+            # Unified WFP4A8 runs append both decode_phased and wfp4a8_prefill cases to one CSV;
+            # buffer_layout/compiled_spec_hashes/check_rank_imbalance are tracked per case in prefill_cases.
+            per_case_keys = {"buffer_layout", "compiled_spec_hashes", "check_rank_imbalance"}
             for key, expected_val in run_meta.items():
+                if case_name is not None and key in per_case_keys:
+                    continue
                 actual_val = existing.get(key, False if key == "check_rank_imbalance" else None)
                 if actual_val != expected_val:
                     mismatches.append(f"{key}: existing={actual_val!r} != current={expected_val!r}")
@@ -374,10 +384,14 @@ def _load_resume_state(
 def _append_csv_row(csv_path: Path, row: Dict[str, Any]) -> None:
     write_header = not csv_path.is_file() or csv_path.stat().st_size == 0
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    fields = CSV_FIELDS
+    if not write_header:
+        with csv_path.open("r", encoding="utf-8", newline="") as rf:
+            existing_header = next(csv.reader(rf), None)
+        if existing_header == BASE_CSV_FIELDS:
+            fields = BASE_CSV_FIELDS
     with csv_path.open("a", encoding="utf-8", newline="") as f:
-        # Keep the original Decode header for compatibility with existing runs.
-        fields = CSV_FIELDS if row["buffer_layout"] == WFP4A8_PREFILL else BASE_CSV_FIELDS
-        writer = csv.DictWriter(f, fieldnames=fields)
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         if write_header:
             writer.writeheader()
         writer.writerow(row)
@@ -621,11 +635,9 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             "gemm_only": bool(args.gemm_only),
             "tactic_env_clean": True,
         }
-        if prefill:
-            run_meta["check_rank_imbalance"] = bool(args.check_rank_imbalance)
-            case_meta = dict(resume_ctx, compiled_spec_hashes=compiled_spec_hashes)
-        else:
-            case_meta = None
+        run_meta["check_rank_imbalance"] = bool(args.check_rank_imbalance)
+        case_meta = dict(resume_ctx, compiled_spec_hashes=compiled_spec_hashes)
+        if not prefill:
             run_meta["compiled_spec_hashes"] = compiled_spec_hashes
         _validate_or_write_run_meta(
             csv_path=csv_path,
@@ -633,7 +645,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             resume=bool(args.resume),
             force_resume=bool(args.force_resume),
             rank=rank,
-            case_name=args.case_name if prefill else None,
+            case_name=args.case_name,
             case_meta=case_meta,
         )
         dist.barrier()
@@ -981,8 +993,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                         stage1_defaults = {
                             "num_dispatch_ctas": hw_attrs[kid]["resolved_ndisp"],
                             "grid_size": hw_attrs[kid]["resolved_grid"],
-                            "overlap_threshold": 512,
-                            "pull_blocks": 48,
+                            "split_k_threshold": 0,
                         }
 
                     for axis in axes:

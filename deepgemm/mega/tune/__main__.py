@@ -31,7 +31,17 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
     import deepgemm.mega._C as _C
 
     topk, hidden, ih = (int(x.strip()) for x in args.shape.split(","))
+    tokens_preview = [int(x.strip()) for x in args.tokens.split(",") if x.strip()]
+    cap_preview = args.capacity if args.capacity is not None else (max(64, max(tokens_preview)) if tokens_preview else 256)
     prefill = args.mode == "wfp4a8" and args.buffer_layout == WFP4A8_PREFILL_BUFFER_LAYOUT
+    if args.mode == "wfp4a8" and not args.buffer_layout:
+        probe_arch = args.arch or detect_device_arch_and_cus()[0]
+        probe_cus = args.num_cus if args.num_cus > 0 else detect_device_arch_and_cus()[1]
+        auto_pol = resolve_init_contract(
+            quant_mode=args.mode, transport=args.transport, arch=probe_arch, num_cus=probe_cus,
+            num_topk=topk, hidden=hidden, intermediate_hidden=ih, num_max_tokens_per_rank=cap_preview,
+        )
+        prefill = auto_pol.buffer_layout == WFP4A8_PREFILL_BUFFER_LAYOUT
     if prefill and (args.ep <= 0 or args.experts <= 0 or args.experts % args.ep):
         raise ValueError("Prefill inspect requires positive --experts divisible by positive --ep")
     epr = args.experts // args.ep if (args.experts % args.ep == 0) else 0

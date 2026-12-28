@@ -539,25 +539,56 @@ def _validated_transport(mode: str, override: Optional[str]) -> str:
     return transport
 
 
-def _wfp4a8_local_config(shape, transport, decode, rank):
-    """Resolve the local phase, candidate input layout and compiled tactics."""
+def _wfp4a8_decode_hw_supported(shape) -> bool:
     ranks, experts, capacity, topk, hidden, ih = shape
-    env = os.environ.get("DG_MEGA_WFP4A8_DECODE", "").strip()
-    if env not in ("", "0", "1"):
-        raise ValueError(f"DG_MEGA_WFP4A8_DECODE must be 0 or 1, got {env!r}")
-    want_decode = decode is True or (decode is None and env == "1")
-    if want_decode:
+    return (
+        hasattr(_C, "wfp4a8_decode_mega_moe")
+        and 1 <= topk <= 32
+        and 256 <= hidden <= 16384 and hidden % 256 == 0
+        and 256 <= ih <= 8192 and ih % 256 == 0
+        and 1 <= ranks <= 8 and experts % ranks == 0
+        and 1 <= experts // ranks <= 128
+        and 0 < capacity <= WFP4A8_DECODE_MAX_TOKENS
+    )
+
+
+def _wfp4a8_has_prefill_env_override() -> bool:
+    if os.environ.get("DG_EXPERIMENT_WFP4A8_PACKED8") == "0":
+        return True
+    return any(
+        os.environ.get(k, "").strip() != ""
+        for k in (
+            "W4A8_GRID", "W4A8_NDISP", "W4A8_WFP4A8_W8",
+            "W4A8_L1_PREPULL_EXPERTS", "W4A8_L1_PULL_SMS", "W4A8_L1_NGROUP",
+        )
+    )
+
+
+def _wfp4a8_local_config(shape, transport, decode, rank):
+    """Resolve the local phase, candidate input layout and compiled tactics.
+
+    Phase resolution order:
+      - Explicit ``wfp4a8_decode=True`` / ``DG_MEGA_WFP4A8_DECODE=1`` -> force Decode.
+      - Explicit ``wfp4a8_decode=False`` / ``DG_MEGA_WFP4A8_DECODE=0`` -> force Prefill.
+      - ``wfp4a8_decode=None`` with ``DG_MEGA_WFP4A8_DECODE`` unset or ``auto`` ->
+        consult ``init_policy_CU<cu>.json`` / ``init_policy.json`` (auto-selecting
+        Decode vs Prefill by tuned capacity crossover without hardcoded thresholds).
+    """
+    ranks, experts, capacity, topk, hidden, ih = shape
+    env = os.environ.get("DG_MEGA_WFP4A8_DECODE", "").strip().lower()
+    if env not in ("", "0", "1", "auto"):
+        raise ValueError(f"DG_MEGA_WFP4A8_DECODE must be 0, 1, or auto, got {env!r}")
+    if decode is True or (decode is None and env == "1"):
+        phase_pref: Optional[bool] = True
+    elif decode is False or (decode is None and env == "0"):
+        phase_pref = False
+    else:
+        phase_pref = None  # auto via Tier-1 init_policy
+
+    if phase_pref is True:
         if os.environ.get("DG_EXPERIMENT_WFP4A8_PACKED8") == "0":
             raise ValueError("WFP4A8 decode requires BF8 Packed8 weights; unset DG_EXPERIMENT_WFP4A8_PACKED8=0")
-        if not (
-            hasattr(_C, "wfp4a8_decode_mega_moe")
-            and 1 <= topk <= 32
-            and 256 <= hidden <= 16384 and hidden % 256 == 0
-            and 256 <= ih <= 8192 and ih % 256 == 0
-            and 1 <= ranks <= 8 and experts % ranks == 0
-            and 1 <= experts // ranks <= 128
-            and 0 < capacity <= WFP4A8_DECODE_MAX_TOKENS
-        ):
+        if not _wfp4a8_decode_hw_supported(shape):
             raise ValueError(
                 "WFP4A8 decode explicitly requested but unsupported for "
                 f"(ranks={ranks}, experts={experts}, topk={topk}, "
@@ -567,10 +598,18 @@ def _wfp4a8_local_config(shape, transport, decode, rank):
     arch, cus = detect_device_arch_and_cus()
     use_decode = False
     bucket = 0
-    if want_decode and arch == "gfx938" and cus in (64, 72):
+    can_try_decode = (
+        arch == "gfx938" and cus in (64, 72)
+        and (
+            phase_pref is True
+            or (phase_pref is None and _wfp4a8_decode_hw_supported(shape) and not _wfp4a8_has_prefill_env_override())
+        )
+    )
+    if can_try_decode:
         contract = resolve_init_contract(
             quant_mode="wfp4a8", transport=transport, arch=arch, num_cus=cus,
-            num_topk=topk, hidden=hidden, intermediate_hidden=ih, num_max_tokens_per_rank=capacity,
+            num_topk=topk, hidden=hidden, intermediate_hidden=ih,
+            num_max_tokens_per_rank=capacity, decode=phase_pref,
         )
         use_decode = (contract.weight_layout, contract.buffer_layout, contract.scale_mode) == (
             WFP4A8_DECODE_WEIGHT_LAYOUT, "decode_phased", WFP4A8_DECODE_SCALE_MODE,

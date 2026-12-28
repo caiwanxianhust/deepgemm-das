@@ -33,9 +33,12 @@ def _default_contract(
 ) -> InitContract:
     if quant_mode == "wfp4a8":
         if num_max_tokens_per_rank > WFP4A8_DECODE_MAX_TOKENS:
-            raise ValueError(
-                f"No WFP4A8 init policy for capacity={num_max_tokens_per_rank}; "
-                f"decode covers up to {WFP4A8_DECODE_MAX_TOKENS} tokens per rank"
+            return InitContract(
+                quant_mode="wfp4a8",
+                weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+                buffer_layout=WFP4A8_PREFILL_BUFFER_LAYOUT,
+                transport=transport,
+                scale_mode=WFP4A8_DECODE_SCALE_MODE,
             )
         return InitContract(
             quant_mode="wfp4a8",
@@ -53,15 +56,30 @@ def _env_override_contract(
     num_max_tokens_per_rank: int,
     decode: Optional[bool] = None,
 ) -> Optional[InitContract]:
-    # The caller chooses the phase before resolving a policy. A Prefill
-    # buffer remains Prefill even when its capacity also fits Decode.
-    if quant_mode == "wfp4a8" and decode is False:
-        return InitContract(
-            quant_mode=quant_mode, transport=transport,
-            weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
-            buffer_layout=WFP4A8_PREFILL_BUFFER_LAYOUT,
-            scale_mode=WFP4A8_DECODE_SCALE_MODE,
-        )
+    # Explicit phase overrides bypass policy tables:
+    #   decode=False -> pin BM64 Prefill even at small capacities
+    #   decode=True  -> pin Push Decode (capped by C++ buffer limit WFP4A8_DECODE_MAX_TOKENS)
+    #   decode=None  -> auto-select from init_policy_CU<cu>.json / init_policy.json
+    if quant_mode == "wfp4a8":
+        if decode is False:
+            return InitContract(
+                quant_mode=quant_mode, transport=transport,
+                weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+                buffer_layout=WFP4A8_PREFILL_BUFFER_LAYOUT,
+                scale_mode=WFP4A8_DECODE_SCALE_MODE,
+            )
+        if decode is True:
+            if num_max_tokens_per_rank > WFP4A8_DECODE_MAX_TOKENS:
+                raise ValueError(
+                    f"WFP4A8 decode explicitly requested for capacity={num_max_tokens_per_rank}, "
+                    f"exceeding hardware decode limit {WFP4A8_DECODE_MAX_TOKENS}"
+                )
+            return InitContract(
+                quant_mode=quant_mode, transport=transport,
+                weight_layout=WFP4A8_DECODE_WEIGHT_LAYOUT,
+                buffer_layout="decode_phased",
+                scale_mode=WFP4A8_DECODE_SCALE_MODE,
+            )
     return None
 def _lookup_policy_file(
     config_root: Path,

@@ -1,0 +1,29 @@
+# Unified WFP4A8 MegaMoE AutoTune cases (Decode + Prefill in one run).
+# buffer_layout: auto automatically expands each case into:
+#   - decode_phased  for T <= decode_max_tokens (default 512)
+#   - wfp4a8_prefill for T >= prefill_min_tokens (default 256, exact-cap + max-cap)
+# aggregate_configs.py then compares both phases on overlap tokens and writes
+# Decode tables, Prefill CAP tables, and the crossover init_policy_CU<cu>.json.
+quant_mode: wfp4a8
+weight_layout: hipc_n32_tile256_bf8
+buffer_layout: auto
+transport: ipc
+
+cases:
+  - name: v41_ep8_unified
+    num_experts: 384
+    num_ranks: 8
+    num_topk: 6
+    hidden: 5120
+    intermediate_hidden: 2304
+    prefill_min_tokens: 256
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+
+  - name: v42_ep8_unified
+    num_experts: 256
+    num_ranks: 8
+    num_topk: 8
+    hidden: 6144
+    intermediate_hidden: 2048
+    prefill_min_tokens: 256
+    tokens: [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]

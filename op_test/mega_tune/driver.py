@@ -131,7 +131,7 @@ def _append_hang_row(csv_path: Path, case: Dict[str, Any], cfg: Dict[str, Any], 
         "quant_mode": hb.get("quant_mode", cfg["quant_mode"]),
         "transport": hb.get("transport", cfg.get("transport", "ipc")),
         "weight_layout": hb.get("weight_layout", cfg.get("weight_layout", "")),
-        "buffer_layout": hb.get("buffer_layout", cfg.get("buffer_layout", "")),
+        "buffer_layout": hb.get("buffer_layout", case.get("buffer_layout", cfg.get("buffer_layout", ""))),
         **{key: hb[key] for key in PREFILL_FIELDS if key in hb},
         "num_experts": E,
         "num_ranks": EP,
@@ -206,12 +206,13 @@ def _run_case_with_watchdog(
     max_restarts = 8
 
     for attempt in range(max_restarts):
+        case_layout = str(case.get("buffer_layout") or cfg.get("buffer_layout", "decode_phased"))
         cmd: List[str] = [
             sys.executable,
             str(worker_py),
             "--case-name", str(case["name"]),
             "--quant-mode", str(cfg["quant_mode"]),
-            "--buffer-layout", str(cfg.get("buffer_layout", "decode_phased")),
+            "--buffer-layout", case_layout,
             "--num-experts", str(case["num_experts"]),
             "--num-ranks", str(case["num_ranks"]),
             "--num-topk", str(case["num_topk"]),
@@ -253,6 +254,74 @@ def _run_case_with_watchdog(
         _append_hang_row(csv_path, case, cfg, hang)
 
     raise RuntimeError(f"case={case['name']} exceeded max_restarts={max_restarts} due to hangs")
+
+
+
+
+def expand_unified_cases(
+    cfg: Dict[str, Any],
+    cases: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Expand ``buffer_layout: auto`` WFP4A8 cases into Decode + Prefill sub-cases.
+
+    A single unified case with e.g. ``tokens: [1, 2, ..., 512, 1024, ..., 8192]``
+    is expanded so one driver run benchmarks:
+      1. ``decode_phased`` for all ``T <= decode_max_tokens`` (default hardware cap 512)
+      2. ``wfp4a8_prefill`` for overlap tokens (``>= prefill_min_tokens``, default 256)
+         and large tokens (exact-cap runs plus a long-lived max-cap run when >1 token).
+    ``aggregate_configs.py`` then compares both layouts on overlap tokens and emits
+    all Decode tables, Prefill CAP tables, and the crossover ``init_policy_CU<cu>.json``.
+    """
+    from runners import WFP4A8_PREFILL as WFP4A8_PREFILL_BUFFER_LAYOUT
+    WFP4A8_DECODE_MAX_TOKENS = 512
+
+    qmode = str(cfg.get("quant_mode", ""))
+    top_layout = str(cfg.get("buffer_layout", "decode_phased"))
+    expanded: List[Dict[str, Any]] = []
+    for case in cases:
+        layout = str(case.get("buffer_layout") or top_layout)
+        if qmode != "wfp4a8" or layout != "auto":
+            expanded.append(dict(case, buffer_layout=layout))
+            continue
+
+        tokens = sorted({int(x) for x in case["tokens"]})
+        decode_max = min(int(case.get("decode_max_tokens", WFP4A8_DECODE_MAX_TOKENS)), WFP4A8_DECODE_MAX_TOKENS)
+        prefill_min = int(case.get("prefill_min_tokens", 256))
+        decode_tokens = [tok for tok in tokens if 0 < tok <= decode_max]
+        prefill_tokens = [tok for tok in tokens if tok >= prefill_min]
+
+        if decode_tokens:
+            dec_case = dict(case)
+            dec_case["name"] = f"{case['name']}__decode"
+            dec_case["buffer_layout"] = "decode_phased"
+            dec_case["tokens"] = decode_tokens
+            dec_case.pop("capacity", None)
+            expanded.append(dec_case)
+
+        if prefill_tokens:
+            raw_caps = case.get("prefill_capacities")
+            if raw_caps is not None:
+                caps = sorted({((int(c) + 63) // 64) * 64 for c in raw_caps})
+            else:
+                caps = sorted({((tok + 63) // 64) * 64 for tok in prefill_tokens})
+            max_cap = caps[-1]
+            for cap in caps:
+                sub_tokens = (
+                    [tok for tok in prefill_tokens if tok <= cap]
+                    if cap == max_cap and len(prefill_tokens) > 1
+                    else [tok for tok in prefill_tokens if ((tok + 63) // 64) * 64 == cap]
+                )
+                if not sub_tokens:
+                    sub_tokens = [tok for tok in prefill_tokens if tok <= cap]
+                if not sub_tokens:
+                    continue
+                pre_case = dict(case)
+                pre_case["name"] = f"{case['name']}__prefill_cap{cap}"
+                pre_case["buffer_layout"] = WFP4A8_PREFILL_BUFFER_LAYOUT
+                pre_case["capacity"] = cap
+                pre_case["tokens"] = sub_tokens
+                expanded.append(pre_case)
+    return expanded
 
 
 def parse_args() -> argparse.Namespace:
@@ -299,14 +368,19 @@ def main() -> None:
     hb_path = out_dir / "heartbeat.json"
 
     if not args.emit_only:
-        layout = cfg.get("buffer_layout", "decode_phased")
-        create_runner(str(cfg["quant_mode"]), layout)
-        assert_no_tactic_env_overrides(str(cfg["quant_mode"]), layout)
         only_set = {x.strip() for x in args.only_cases.split(",") if x.strip()}
-        selected_cases = [
+        raw_selected = [
             c for c in cfg["cases"]
             if not only_set or c["name"] in only_set
         ]
+        selected_cases = expand_unified_cases(cfg, raw_selected)
+        layouts_used = sorted({
+            str(c.get("buffer_layout") or cfg.get("buffer_layout", "decode_phased"))
+            for c in selected_cases
+        }) or [str(cfg.get("buffer_layout", "decode_phased"))]
+        for layout in layouts_used:
+            create_runner(str(cfg["quant_mode"]), layout)
+            assert_no_tactic_env_overrides(str(cfg["quant_mode"]), layout)
         if not args.skip_idle_check and selected_cases:
             max_ranks = max(int(c["num_ranks"]) for c in selected_cases)
             _check_gpus_idle(max_ranks, wait_idle=args.wait_gpu_idle)
