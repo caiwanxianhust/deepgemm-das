@@ -1150,5 +1150,45 @@ class TestTuneFramework(unittest.TestCase):
             )
             self.assertIn("WFP4A8 Phase Crossover", rep_md.read_text(encoding="utf-8"))
 
+    def test_wfp4a8_review_fixes(self):
+        import driver as tune_driver
+        from aggregate_configs import _build_init_policy_rules
+
+        # 1) Trailing rule invariant + 64-alignment in _build_init_policy_rules
+        rules = _build_init_policy_rules(
+            {
+                128: {("hipc_n32_tile256_bf8", "decode_phased"): 0.3},
+                300: {("hipc_n32_tile256_bf8", "decode_phased"): 0.5},
+            },
+            scale_mode="channelwise_fp32",
+            enforce_wfp4a8_invariants=True,
+        )
+        self.assertEqual(len(rules), 2)
+        self.assertEqual(rules[0]["buffer_layout"], "decode_phased")
+        self.assertEqual(rules[0]["max_tokens_per_rank"], 320)  # 300 aligned up to 64
+        self.assertEqual(rules[1]["buffer_layout"], "wfp4a8_prefill")
+        self.assertIsNone(rules[1]["max_tokens_per_rank"])
+
+        # 2) Gap token detection in expand_unified_cases
+        with self.assertRaisesRegex(ValueError, "uncovered token"):
+            tune_driver.expand_unified_cases(
+                {"quant_mode": "wfp4a8", "buffer_layout": "auto"},
+                [{
+                    "name": "gap_case",
+                    "num_experts": E, "num_ranks": EP, "num_topk": TK,
+                    "hidden": H, "intermediate_hidden": IH,
+                    "decode_max_tokens": 128, "prefill_min_tokens": 512,
+                    "tokens": [64, 256, 1024],
+                }],
+            )
+
+        # 3) capacity=0 consistency with vs without policy file
+        c_no_pol = resolve_init_contract(
+            "wfp4a8", "ipc", ARCH, NUM_CUS, TK, H, IH, 0, config_root=Path("/nonexistent_cfg")
+        )
+        c_with_pol = resolve_init_contract("wfp4a8", "ipc", ARCH, NUM_CUS, TK, H, IH, 0)
+        self.assertEqual(c_no_pol.buffer_layout, c_with_pol.buffer_layout)
+        self.assertEqual(c_with_pol.buffer_layout, "decode_phased")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

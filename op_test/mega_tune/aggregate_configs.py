@@ -148,6 +148,8 @@ def _build_init_policy_rules(
     contract_scores_by_tokens: Dict[int, Dict[Tuple[str, str], float]],
     scale_mode: Optional[str] = None,
     include_tested_tokens: bool = False,
+    enforce_wfp4a8_invariants: bool = False,
+    decode_max_tokens: int = 512,
 ) -> List[Dict[str, Any]]:
     """Collapse per-token winning (weight_layout, buffer_layout) into ordered
     max_tokens_per_rank crossover rules for init_policy_CU{cu}.json."""
@@ -181,7 +183,28 @@ def _build_init_policy_rules(
             if include_tested_tokens:
                 rule["tested_tokens_per_rank"] = [tok]
             rules.append(rule)
-    if rules:
+    if enforce_wfp4a8_invariants and rules:
+        # 1) Runtime aligns capacity up to a multiple of 64 and caps decode_phased at decode_max_tokens.
+        for r in rules:
+            if r["buffer_layout"] == "decode_phased":
+                raw_max = r["max_tokens_per_rank"]
+                if raw_max is None:
+                    raw_max = winners[-1][0]
+                aligned_max = ((int(raw_max) + 63) // 64) * 64
+                r["max_tokens_per_rank"] = min(aligned_max, decode_max_tokens)
+        # 2) Trailing null fallback rule must always be wfp4a8_prefill.
+        if rules[-1]["buffer_layout"] != "wfp4a8_prefill":
+            fb_rule: Dict[str, Any] = {
+                "max_tokens_per_rank": None,
+                "weight_layout": rules[-1]["weight_layout"],
+                "buffer_layout": "wfp4a8_prefill",
+            }
+            if scale_mode:
+                fb_rule["scale_mode"] = scale_mode
+            rules.append(fb_rule)
+        else:
+            rules[-1]["max_tokens_per_rank"] = None
+    elif rules:
         rules[-1]["max_tokens_per_rank"] = None
     return rules
 
@@ -712,6 +735,7 @@ def aggregate_csv(
                 tok_map,
                 scale_mode=scale_mode,
                 include_tested_tokens=(qmode == "wfp4a8"),
+                enforce_wfp4a8_invariants=(qmode == "wfp4a8"),
             )
             if rules:
                 shape_policies[skey_str] = {"rules": rules}

@@ -324,7 +324,13 @@ def _validate_or_write_run_meta(
     if rank == 0 and (not csv_has_data or force_resume or case_name is not None):
         if case_name is not None:
             cases[case_name] = case_meta
-            run_meta = dict(run_meta, prefill_cases=cases)
+            if meta_path.is_file() and csv_has_data and not force_resume:
+                # Preserve existing top-level provenance; only update per-case entries.
+                base_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                base_meta["prefill_cases"] = cases
+                run_meta = base_meta
+            else:
+                run_meta = dict(run_meta, prefill_cases=cases)
         meta_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = meta_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(run_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -993,8 +999,9 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                         stage1_defaults = {
                             "num_dispatch_ctas": hw_attrs[kid]["resolved_ndisp"],
                             "grid_size": hw_attrs[kid]["resolved_grid"],
-                            "split_k_threshold": 0,
                         }
+                        if args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased":
+                            stage1_defaults["split_k_threshold"] = 0
 
                     for axis in axes:
                         best_axis_launch = dict(anchor_launch)

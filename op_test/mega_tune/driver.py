@@ -287,6 +287,12 @@ def expand_unified_cases(
         tokens = sorted({int(x) for x in case["tokens"]})
         decode_max = min(int(case.get("decode_max_tokens", WFP4A8_DECODE_MAX_TOKENS)), WFP4A8_DECODE_MAX_TOKENS)
         prefill_min = int(case.get("prefill_min_tokens", 256))
+        gap_tokens = [tok for tok in tokens if decode_max < tok < prefill_min]
+        if gap_tokens:
+            raise ValueError(
+                f"Unified case {case['name']!r} has uncovered token(s) {gap_tokens} between "
+                f"decode_max_tokens={decode_max} and prefill_min_tokens={prefill_min}"
+            )
         decode_tokens = [tok for tok in tokens if 0 < tok <= decode_max]
         prefill_tokens = [tok for tok in tokens if tok >= prefill_min]
 
@@ -369,11 +375,13 @@ def main() -> None:
 
     if not args.emit_only:
         only_set = {x.strip() for x in args.only_cases.split(",") if x.strip()}
-        raw_selected = [
-            c for c in cfg["cases"]
-            if not only_set or c["name"] in only_set
+        expanded_all = expand_unified_cases(cfg, list(cfg["cases"]))
+        selected_cases = [
+            c for c in expanded_all
+            if not only_set
+            or c["name"] in only_set
+            or c["name"].split("__", 1)[0] in only_set
         ]
-        selected_cases = expand_unified_cases(cfg, raw_selected)
         layouts_used = sorted({
             str(c.get("buffer_layout") or cfg.get("buffer_layout", "decode_phased"))
             for c in selected_cases

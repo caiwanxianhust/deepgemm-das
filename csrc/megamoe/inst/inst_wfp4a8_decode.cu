@@ -96,15 +96,9 @@ struct Wfp4a8DecodeWrapper {
             return true;
         }();
         (void)verified;
-        if constexpr (Tile::kCTAsPerCU == 2 && Tile::kTotalWarps == 8) {
-            TORCH_CHECK(smem_bytes <= 32768,
-                        "wfp4a8_decode 2 CTA/CU x 8 waves requires <= 32 KiB dynamic LDS, got ",
-                        smem_bytes);
-        } else if constexpr (Tile::kCTAsPerCU == 4) {
-            TORCH_CHECK(smem_bytes <= 16384,
-                        "wfp4a8_decode 4 CTA/CU requires <= 16 KiB dynamic LDS, got ",
-                        smem_bytes);
-        }
+        TORCH_CHECK(static_cast<size_t>(Tile::kCTAsPerCU) * smem_bytes <= 65536u,
+                    "wfp4a8_decode ", Tile::kCTAsPerCU, " CTA/CU exceeds 64 KiB LDS/CU with smem=",
+                    smem_bytes);
     }
 
     static std::vector<LaunchAxis> suggest_launch_axes(int /*num_cus*/,

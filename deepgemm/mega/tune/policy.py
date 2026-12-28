@@ -121,7 +121,13 @@ def _lookup_policy_file(
                 if not isinstance(rule, dict):
                     continue
                 max_t = rule.get("max_tokens_per_rank")
-                if max_t is None or (num_max_tokens_per_rank > 0 and num_max_tokens_per_rank <= int(max_t)):
+                # capacity <= 0 means unspecified/minimum: match the first finite rule
+                # (consistent with _default_contract returning decode_phased).
+                if (
+                    max_t is None
+                    or num_max_tokens_per_rank <= 0
+                    or num_max_tokens_per_rank <= int(max_t)
+                ):
                     wl = str(rule.get("weight_layout", "")).strip()
                     bl = str(rule.get("buffer_layout", "")).strip()
                     if wl and bl:
@@ -149,10 +155,21 @@ def resolve_init_contract(
     config_root: Optional[Path] = None,
     decode: Optional[bool] = None,
 ) -> InitContract:
-    """Resolve the WFP4A8 layout. The decode argument is reserved for compatibility."""
+    """Resolve explicit phase > CU-specific policy > defaults.
+
+    For WFP4A8:
+      - ``decode=False`` pins the BM64 Prefill contract (``wfp4a8_prefill``).
+      - ``decode=True`` pins Push Decode (``decode_phased``, capped at
+        ``WFP4A8_DECODE_MAX_TOKENS``).
+      - ``decode=None`` consults ``init_policy_CU<cu>.json`` / ``init_policy.json``
+        to auto-select Decode vs Prefill by tuned capacity crossover.
+    CU filenames are formed dynamically from ``num_cus``.
+    """
     if quant_mode != "wfp4a8":
         raise ValueError(f"Unsupported quant_mode for InitContract: {quant_mode!r}")
-
+    env_contract = _env_override_contract(quant_mode, transport, num_max_tokens_per_rank, decode)
+    if env_contract is not None:
+        return env_contract
     cfg_root = (
         Path(config_root)
         if config_root is not None
@@ -164,7 +181,7 @@ def resolve_init_contract(
     )
     if pol is not None:
         wl, bl, scale_mode = pol
-        if scale_mode is None and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
+        if scale_mode is None and quant_mode == "wfp4a8" and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
             scale_mode = WFP4A8_DECODE_SCALE_MODE
         return InitContract(
             quant_mode=quant_mode,

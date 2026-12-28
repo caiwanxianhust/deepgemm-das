@@ -595,7 +595,20 @@ def _wfp4a8_local_config(shape, transport, decode, rank):
                 f"hidden={hidden}, ih={ih}, cap={capacity})."
             )
 
+    # When phase is automatic, let explicit DG_MEGA_TACTIC guide Decode vs Prefill.
+    if phase_pref is None:
+        raw_tactic = os.environ.get("DG_MEGA_TACTIC", "").strip()
+        if "wfp4a8_prefill" in raw_tactic:
+            phase_pref = False
+        elif "wfp4a8_decode" in raw_tactic:
+            phase_pref = True
+
     arch, cus = detect_device_arch_and_cus()
+    if phase_pref is True and not (arch == "gfx938" and cus in (64, 72)):
+        raise ValueError(
+            f"WFP4A8 decode explicitly requested, but device arch={arch!r} num_cus={cus} "
+            "is not supported (requires gfx938 with 64 or 72 CUs)."
+        )
     use_decode = False
     bucket = 0
     can_try_decode = (
@@ -619,8 +632,9 @@ def _wfp4a8_local_config(shape, transport, decode, rank):
             raise RuntimeError("WFP4A8 MegaMoE requires a current extension with DG_MEGA_BUILD_WFP4A8=1.")
         if (hidden, ih) not in ((5120, 2304), (6144, 2048)):
             raise ValueError(
-                "WFP4A8 MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
-                f"and (hidden=6144, intermediate_hidden=2048), got {hidden}/{ih}"
+                "WFP4A8 Prefill supports (hidden=5120, intermediate_hidden=2304) and "
+                f"(hidden=6144, intermediate_hidden=2048), got {hidden}/{ih}. "
+                f"Generic aligned shapes are only supported on WFP4A8 Decode with capacity <= {WFP4A8_DECODE_MAX_TOKENS}."
             )
         bucket = _C.wfp4a8_prefill_bucket(*shape)
         if not bucket:

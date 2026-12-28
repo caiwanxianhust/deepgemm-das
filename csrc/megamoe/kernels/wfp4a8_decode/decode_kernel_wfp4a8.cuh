@@ -545,7 +545,8 @@ void wfp4a8_decode(
          g += num_blocks * blockDim.x) {
         l1_done_cnt[g] = 0u;
     }
-    if constexpr (rows == 16u && kG1Columns == 512u && Tile::kCTAsPerCU <= 2u) {
+    constexpr bool kTileSupportsSplitK = (rows == 16u && kG1Columns == 512u && Tile::kCTAsPerCU <= 2u);
+    if constexpr (kTileSupportsSplitK) {
         // Clear split-K counters every launch. Gating below (total_l1 <= eff_splitk_cap)
         // disables the split-K path entirely when the launch exceeds the cap, so stale
         // counters can never be observed by a role0/role1 consumer. The zeroing stores are
@@ -1030,7 +1031,7 @@ void wfp4a8_decode(
 
         // Post-Push Dynamic L1 Split-K=2 gate (BM == 16, L1BN == 512, c<=2 only; zero D2H, 100% HIP Graph safe).
         // split_k_threshold: <0 disables; 0 uses default auto threshold (144); >0 uses explicit cap.
-        constexpr bool kTileSupportsSplitK = (rows == 16u && kG1Columns == 512u && Tile::kCTAsPerCU <= 2u);
+
         const uint32_t eff_splitk_cap = (split_k_threshold < 0)
             ? 0u
             : ((split_k_threshold > 0)
