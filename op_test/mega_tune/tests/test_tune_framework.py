@@ -540,6 +540,44 @@ class TestTuneFramework(unittest.TestCase):
                 launch(*args, **kwargs)
                 native.assert_called_once()
 
+    def test_kernel_id_field_widths(self):
+        template = "wfp4a8_decode.m16k128_n64x12_w8m7x6_s2x3_c4_pin5_g256"
+        for token, limit in (("m16", 65535), ("k128", 65535), ("n64", 65535),
+                             ("x12", 65535), ("g256", 65535), ("w8", 255), ("m7", 255),
+                             ("x6", 255), ("s2", 255), ("x3", 255), ("c4", 255), ("pin5", 255)):
+            prefix = token.rstrip("0123456789")
+            valid = template.replace(token, f"{prefix}{limit}")
+            invalid = template.replace(token, f"{prefix}{limit + 1}")
+            with self.subTest(token=token):
+                _cg_mod.parse_kernel_id(valid)
+                with self.assertRaises(ValueError):
+                    _cg_mod.parse_kernel_id(invalid)
+                if hasattr(_C, "parse_mega_moe_kernel_id"):
+                    self.assertEqual(_C.parse_mega_moe_kernel_id(valid)["spec_hash"], _cg_mod.hash_kernel_id(valid))
+                    with self.assertRaises(ValueError):
+                        _C.parse_mega_moe_kernel_id(invalid)
+
+    def test_aot_config_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "configs"
+            out = Path(td) / "out.h"
+            with self.assertRaises(FileNotFoundError):
+                _cg_mod.generate_aot_whitelist(root, out, strict=True)
+            root.mkdir()
+            with self.assertWarnsRegex(RuntimeWarning, "No MegaMoE tuning tables"):
+                self.assertEqual(_cg_mod.generate_aot_whitelist(root, out, strict=True, extra_fallback_ids=()), 0)
+            before = out.read_bytes()
+            kid = "wfp4a8_decode.m16k128_n128x128_w4_s2_c4"
+            (root / "good.json").write_text(json.dumps({"buckets": {"1": {"kernel_id": kid}}}))
+            for data in (b"{", b"\xff", b'{"buckets": []}'):
+                (root / "bad.json").write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "bad.json"):
+                    _cg_mod.generate_aot_whitelist(root, out, strict=True)
+                self.assertEqual(out.read_bytes(), before)
+                with self.assertWarnsRegex(RuntimeWarning, "bad.json"):
+                    entries = _cg_mod.collect_whitelist_entries(root, extra_fallback_ids=())
+                self.assertEqual([entry[-1] for entry in entries], [kid])
+
     def test_aot_whitelist_codegen(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
@@ -556,7 +594,9 @@ class TestTuneFramework(unittest.TestCase):
                 },
             }), encoding="utf-8")
             out_h = td / "generated_mega_aot_whitelist.h"
-            self.assertEqual(_cg_mod.generate_aot_whitelist(td / "empty", out_h, extra_fallback_ids=()), 0)
+            with self.assertWarnsRegex(RuntimeWarning, "empty"):
+                self.assertEqual(_cg_mod.generate_aot_whitelist(td / "empty", out_h, extra_fallback_ids=()), 0)
+            (td / "empty").mkdir()
             self.assertEqual(_cg_mod.generate_aot_whitelist(td / "empty", out_h), len(_cg_mod.BUILTIN_SAFE_FALLBACK_IDS))
             k_safe = "wfp4a8_decode.m16k128_n256x256_w4_s2_c4"
             n = _cg_mod.generate_aot_whitelist(td / "configs", out_h, extra_fallback_ids=(k_safe,))

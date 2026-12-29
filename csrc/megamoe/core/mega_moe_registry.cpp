@@ -16,11 +16,12 @@ inline void hash_combine(size_t& seed, size_t val) noexcept {
     seed ^= val + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
 }
 
-uint32_t parse_u32_strict(std::string_view sv, std::string_view ctx) {
+template <typename UInt>
+UInt parse_unsigned_strict(std::string_view sv, std::string_view ctx) {
     if (sv.empty()) {
         throw std::invalid_argument("Empty integer token in kernel_id: " + std::string(ctx));
     }
-    uint32_t val = 0;
+    UInt val = 0;  // from_chars checks the destination width before assignment.
     const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
     if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
         throw std::invalid_argument("Invalid integer token '" + std::string(sv) +
@@ -111,8 +112,8 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
             throw std::invalid_argument("Expected 'm<BM>k<BK>' in kernel_id: " +
                                         std::string(kernel_id));
         }
-        d.bm = static_cast<uint16_t>(parse_u32_strict(t.substr(1, kpos - 1), kernel_id));
-        d.bk = static_cast<uint16_t>(parse_u32_strict(t.substr(kpos + 1), kernel_id));
+        d.bm = parse_unsigned_strict<uint16_t>(t.substr(1, kpos - 1), kernel_id);
+        d.bk = parse_unsigned_strict<uint16_t>(t.substr(kpos + 1), kernel_id);
     }
 
     // Token 1: n<L1BN>x<L2BN>
@@ -123,8 +124,8 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
             throw std::invalid_argument("Expected 'n<L1BN>x<L2BN>' in kernel_id: " +
                                         std::string(kernel_id));
         }
-        d.l1_bn = static_cast<uint16_t>(parse_u32_strict(t.substr(1, xpos - 1), kernel_id));
-        d.l2_bn = static_cast<uint16_t>(parse_u32_strict(t.substr(xpos + 1), kernel_id));
+        d.l1_bn = parse_unsigned_strict<uint16_t>(t.substr(1, xpos - 1), kernel_id);
+        d.l2_bn = parse_unsigned_strict<uint16_t>(t.substr(xpos + 1), kernel_id);
     }
 
     // Token 2: w<TW> or w<TW>m<L1MW>x<L2MW>
@@ -136,7 +137,7 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
         }
         const size_t mpos = t.find('m');
         if (mpos == std::string_view::npos) {
-            const uint8_t tw = static_cast<uint8_t>(parse_u32_strict(t.substr(1), kernel_id));
+            const uint8_t tw = parse_unsigned_strict<uint8_t>(t.substr(1), kernel_id);
             d.total_warps   = tw;
             d.l1_math_warps = tw;
             d.l2_math_warps = tw;
@@ -146,9 +147,9 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
                 throw std::invalid_argument("Expected 'w<TW>m<L1MW>x<L2MW>' in kernel_id: " +
                                             std::string(kernel_id));
             }
-            d.total_warps   = static_cast<uint8_t>(parse_u32_strict(t.substr(1, mpos - 1), kernel_id));
-            d.l1_math_warps = static_cast<uint8_t>(parse_u32_strict(t.substr(mpos + 1, xpos - mpos - 1), kernel_id));
-            d.l2_math_warps = static_cast<uint8_t>(parse_u32_strict(t.substr(xpos + 1), kernel_id));
+            d.total_warps   = parse_unsigned_strict<uint8_t>(t.substr(1, mpos - 1), kernel_id);
+            d.l1_math_warps = parse_unsigned_strict<uint8_t>(t.substr(mpos + 1, xpos - mpos - 1), kernel_id);
+            d.l2_math_warps = parse_unsigned_strict<uint8_t>(t.substr(xpos + 1), kernel_id);
         }
     }
 
@@ -161,12 +162,12 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
         }
         const size_t xpos = t.find('x');
         if (xpos == std::string_view::npos) {
-            const uint8_t st = static_cast<uint8_t>(parse_u32_strict(t.substr(1), kernel_id));
+            const uint8_t st = parse_unsigned_strict<uint8_t>(t.substr(1), kernel_id);
             d.l1_stages = st;
             d.l2_stages = st;
         } else {
-            d.l1_stages = static_cast<uint8_t>(parse_u32_strict(t.substr(1, xpos - 1), kernel_id));
-            d.l2_stages = static_cast<uint8_t>(parse_u32_strict(t.substr(xpos + 1), kernel_id));
+            d.l1_stages = parse_unsigned_strict<uint8_t>(t.substr(1, xpos - 1), kernel_id);
+            d.l2_stages = parse_unsigned_strict<uint8_t>(t.substr(xpos + 1), kernel_id);
         }
     }
 
@@ -177,17 +178,17 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
             throw std::invalid_argument("Expected 'c<OCC>' in kernel_id: " +
                                         std::string(kernel_id));
         }
-        d.ctas_per_cu = static_cast<uint8_t>(parse_u32_strict(t.substr(1), kernel_id));
+        d.ctas_per_cu = parse_unsigned_strict<uint8_t>(t.substr(1), kernel_id);
     }
 
     // Optional tail tokens
     for (size_t i = 5; i < tokens.size(); ++i) {
         const auto t = tokens[i];
         if (t.size() > 3 && t.substr(0, 3) == "pin") {
-            const uint8_t p = static_cast<uint8_t>(parse_u32_strict(t.substr(3), kernel_id));
+            const uint8_t p = parse_unsigned_strict<uint8_t>(t.substr(3), kernel_id);
             d.pin_warps = (p == d.total_warps) ? 0u : p;
         } else if (t.size() > 1 && t[0] == 'g') {
-            d.quant_group = static_cast<uint16_t>(parse_u32_strict(t.substr(1), kernel_id));
+            d.quant_group = parse_unsigned_strict<uint16_t>(t.substr(1), kernel_id);
         } else if (t == "tail12") {
             d.l1_tail_mode = L1TailMode::TAIL_ALL_WARP;
         } else if (t == "mix4") {

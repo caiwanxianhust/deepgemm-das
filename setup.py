@@ -980,7 +980,7 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
         codegen = run_path(os.path.join(root, 'csrc', 'megamoe', 'codegen_aot_whitelist.py'))
         header = os.path.join(root, 'build', 'generated_mega_aot_whitelist.h')
         count = codegen['generate_aot_whitelist'](
-            os.path.join(root, 'deepgemm', 'mega', 'configs'), header)
+            os.path.join(root, 'deepgemm', 'mega', 'configs'), header, strict=True)
         include_dirs.append(os.path.dirname(header))
         for flags in (mega_cxx, mega_nvcc):
             flags.append('-DDG_MEGA_AOT_PRUNED=1')

@@ -71,6 +71,18 @@ int main() {
     }
     assert(!cu_mask_matches(kCuMask64Or72, 80));
 
+    // Out-of-range values used to alias legal descriptors after narrowing.
+    for (const char* id : {"wfp4a8_decode.m65552k128_n256x256_w4_s2_c4",
+                           "wfp4a8_decode.m16k128_n256x256_w260_s2_c4",
+                           "wfp4a8_decode.m16k128_n256x256_w4_s2_c4_pin260",
+                           "wfp4a8_decode.m16k128_n256x256_w4_s2_c4_g65536"}) {
+        try {
+            parse_kernel_id(id);
+            assert(false && "Expected out-of-range kernel_id rejection");
+        } catch (const std::invalid_argument&) {
+        }
+    }
+
     std::vector<KernelDescriptor> specs = {
         // WFP4A8 Decode
         Wfp4a8DecodeTileSpec<16, 64, 64, 2, 6>::kDesc,
