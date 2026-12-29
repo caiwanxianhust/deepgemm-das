@@ -1776,6 +1776,8 @@ def _wfp4a8_mega_moe(
     FP32 scales (unified between Prefill and Decode).
     """
     is_decode = bool(getattr(sym_buffer, "wfp4a8_decode", False))
+    if not is_decode and tactic is not None:
+        raise ValueError("Explicit tactic is only supported for WFP4A8 Decode")
     if not is_decode and not hasattr(_C, "wfp4a8_mega_moe"):
         raise RuntimeError(
             "WFP4A8 MegaMoE is not in this build. Rebuild without "
@@ -1889,7 +1891,7 @@ def wfp4a8_mega_moe(
     tokens_all_ranks: int = -1,
     tactic: Optional[Any] = None,
 ):
-    """Launch WFP4A8 MegaMoE (Decode or Prefill based on sym_buffer contract)."""
+    """Launch WFP4A8 MegaMoE. Only Decode buffers support an explicit tactic."""
     _wfp4a8_mega_moe(
         y, l1_weights, l2_weights, sym_buffer,
         activation_clamp, fast_math, False,
@@ -1919,6 +1921,7 @@ def fp8_mega_moe(
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
 
+    For WFP4A8, only Decode buffers support an explicit tactic.
     For W4A8 MLS prefill, omit ``combine_dtype`` to use the buffer's format.
     An explicit value must match the buffer. Output remains BF16.
 

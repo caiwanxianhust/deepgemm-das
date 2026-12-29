@@ -27,7 +27,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import warnings
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -245,10 +245,20 @@ class TestTuneFramework(unittest.TestCase):
                 self.assertTrue(any("corrupted init policy" in str(w.message) for w in wlist))
             self.assertEqual(c_def.buffer_layout, "decode_phased")
 
-            # Non-onboarded precisions have no placeholder contracts or runners.
+            # Non-onboarded modes must reject even a matching policy file.
             for unused in ("w4a8", "w8a8_fp8", "w8a8_int8"):
-                with self.assertRaises(ValueError):
-                    resolve_init_contract(unused, "ipc", ARCH, NUM_CUS, TK, H, IH, num_max_tokens_per_rank=64)
+                path = td / ARCH / unused / "ipc" / "init_policy.json"
+                for hit in (False, True):
+                    if hit:
+                        path.parent.mkdir(parents=True)
+                        path.write_text(json.dumps({"shape_policies": {"DEFAULT": {"rules": [
+                            {"weight_layout": "test", "buffer_layout": "test"},
+                        ]}}}), encoding="utf-8")
+                    for decode in (None, False, True):
+                        with self.subTest(mode=unused, hit=hit, decode=decode):
+                            with self.assertRaisesRegex(ValueError, "Unsupported quant_mode"):
+                                resolve_init_contract(unused, "ipc", ARCH, NUM_CUS, TK, H, IH,
+                                                      num_max_tokens_per_rank=64, config_root=td, decode=decode)
 
             import runners as _runners_mod
             self.assertEqual(set(_runners_mod.RUNNER_TYPES.keys()), {"wfp4a8"})
@@ -513,6 +523,22 @@ class TestTuneFramework(unittest.TestCase):
             desc = _C.parse_mega_moe_kernel_id(kid)
             self.assertEqual(desc["canonical_id"], kid)
             self.assertEqual(desc["spec_hash"], _cg_mod.hash_kernel_id(kid))
+
+    @unittest.skipUnless(hasattr(_C, "wfp4a8_mega_moe"), "WFP4A8 extension unavailable")
+    def test_prefill_rejects_explicit_tactic(self):
+        from deepgemm.mega import fp8_mega_moe, wfp4a8_mega_moe
+        from deepgemm.mega.tune import MoeTactic
+
+        buf = Mock(mode="wfp4a8", wfp4a8_decode=False)
+        args = (None, (None, 1), (None, 1), buf)
+        for launch, kwargs in ((wfp4a8_mega_moe, {}), (fp8_mega_moe, {"mode": "wfp4a8"})):
+            with patch.object(_C, "wfp4a8_mega_moe") as native:
+                for tactic in ("explicit", MoeTactic(kernel_id="explicit")):
+                    with self.assertRaisesRegex(ValueError, "WFP4A8 Decode"):
+                        launch(*args, tactic=tactic, **kwargs)
+                native.assert_not_called()
+                launch(*args, **kwargs)
+                native.assert_called_once()
 
     def test_aot_whitelist_codegen(self):
         with tempfile.TemporaryDirectory() as td:

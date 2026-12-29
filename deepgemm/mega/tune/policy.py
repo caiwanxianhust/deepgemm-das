@@ -4,20 +4,13 @@ Resolves immutable initialization contracts (weight_layout, buffer_layout) consi
 across two-phase lifecycles (e.g. sglang-das packing weights at model-load time before
 SymmBuffer is created on first forward).
 
-Priority order:
-  1. Explicit environment variable overrides
-     (MEGAMOE_W8A8_DECODE_OPT_ENABLE, DG_MEGA_ENABLE_RING, DG_MEGA_DISABLE_RING,
-      DG_MEGA_W4A8_DECODE, W4A8_L1_LAYOUT)
-  2. Tier-1 policy JSON:
-     deepgemm/mega/configs/<arch>/<quant_mode>/<transport>/init_policy_CU<cu>.json
-     (falling back to init_policy.json)
-  3. Built-in compatible defaults
+The resolver currently supports WFP4A8 only. It looks up the CU-specific
+init policy, then the shared policy, then the built-in decode contract.
 """
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 import warnings
@@ -48,16 +41,6 @@ def _default_contract(
             scale_mode=WFP4A8_DECODE_SCALE_MODE,
         )
     raise ValueError(f"Unsupported quant_mode for InitContract: {quant_mode!r}")
-
-
-def _env_override_contract(
-    quant_mode: str,
-    transport: str,
-    num_max_tokens_per_rank: int,
-    decode: Optional[bool] = None,
-) -> Optional[InitContract]:
-    del quant_mode, transport, num_max_tokens_per_rank, decode
-    return None
 
 
 def _lookup_policy_file(
@@ -128,17 +111,9 @@ def resolve_init_contract(
     config_root: Optional[Path] = None,
     decode: Optional[bool] = None,
 ) -> InitContract:
-    """Resolve env > CU-specific policy > defaults; W4A8 defaults stay legacy.
-
-    ``decode=True`` explicitly selects W4A8 FAST3, while ``decode=False`` pins
-    its legacy layout. Automatic FAST3 policies require a known capacity <=256.
-    CU filenames are formed dynamically, including CU80 on gfx936.
-    """
-    env_contract = _env_override_contract(quant_mode, transport, num_max_tokens_per_rank, decode)
-    if env_contract is not None:
-        return env_contract
-    if quant_mode == "w4a8" and decode is False:
-        return _default_contract(quant_mode, transport, num_max_tokens_per_rank)
+    """Resolve the WFP4A8 layout. The decode argument is reserved for compatibility."""
+    if quant_mode != "wfp4a8":
+        raise ValueError(f"Unsupported quant_mode for InitContract: {quant_mode!r}")
 
     cfg_root = (
         Path(config_root)
@@ -151,17 +126,7 @@ def resolve_init_contract(
     )
     if pol is not None:
         wl, bl, scale_mode = pol
-        if quant_mode == "w4a8" and (
-            wl == W4A8_DECODE_WEIGHT_LAYOUT or bl == W4A8_DECODE_BUFFER_LAYOUT
-        ):
-            if (wl, bl) != (W4A8_DECODE_WEIGHT_LAYOUT, W4A8_DECODE_BUFFER_LAYOUT):
-                raise ValueError(f"Incompatible W4A8 decode policy layouts: {wl}/{bl}")
-            if not 0 < num_max_tokens_per_rank <= W4A8_DECODE_MAX_TOKENS:
-                return _default_contract(quant_mode, transport, num_max_tokens_per_rank)
-            if scale_mode not in (None, W4A8_DECODE_SCALE_MODE):
-                raise ValueError(f"Unsupported W4A8 decode scale mode: {scale_mode}")
-            return _w4a8_decode_contract(transport, num_max_tokens_per_rank)
-        if scale_mode is None and quant_mode == "wfp4a8" and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
+        if scale_mode is None and wl == WFP4A8_DECODE_WEIGHT_LAYOUT:
             scale_mode = WFP4A8_DECODE_SCALE_MODE
         return InitContract(
             quant_mode=quant_mode,

@@ -2,7 +2,7 @@
 
 Usage:
     python3 -m deepgemm.mega.tune inspect \
-        --mode w8a8_fp8 --shape 6,5120,2304 --experts 384 --ep 8 \
+        --mode wfp4a8 --shape 6,5120,2304 --experts 384 --ep 8 \
         --tokens 1,4,16,32,64,128,256
 """
 
