@@ -28,7 +28,7 @@ except ImportError:
 
 from aggregate_configs import aggregate_csv
 from runners import create_runner
-from worker_bench import CSV_FIELDS, assert_no_tactic_env_overrides
+from worker_bench import CSV_FIELDS, NO_PRUNE_HELP, assert_no_tactic_env_overrides
 
 
 def _load_cases_file(path: Path) -> Dict[str, Any]:
@@ -221,7 +221,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--repeats", type=int, default=5)
     p.add_argument("--min-gain", type=float, default=0.015)
     p.add_argument("--gemm-only", action="store_true")
-    p.add_argument("--no-prune", action="store_true")
+    p.add_argument("--no-prune", action="store_true", help=NO_PRUNE_HELP)
     p.add_argument("--adaptive-anchors", action="store_true")
     p.add_argument("--check-rank-imbalance", action="store_true")
     p.add_argument("--resume", action="store_true")

@@ -40,6 +40,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 CPP_HEURISTIC_ID = "__cpp_heuristic__"
+NO_PRUNE_HELP = "Disable performance heuristics, retaining mandatory CTA residency checks."
 
 
 def _eval_distributed_accuracy(
@@ -170,6 +171,28 @@ def _make_routing_inputs(
     scores, topk_idx = torch.topk(logits, num_topk, dim=-1)
     topk_weights = torch.softmax(scores, dim=-1).to(torch.float32)
     return x_bf16, topk_idx.to(torch.int64), topk_weights
+
+
+def _common_candidates(active: List[str], world_size: int) -> List[str]:
+    """All ranks must launch the same sequence, even when local resources differ."""
+    if world_size == 1:
+        return active
+    import torch.distributed as dist
+
+    by_rank = [None] * world_size
+    dist.all_gather_object(by_rank, active)
+    return sorted(set(active).intersection(*by_rank))
+
+
+def _check_imbalance_output(y: torch.Tensor, tokens: int, kernel_id: str) -> None:
+    import torch
+    import torch.distributed as dist
+
+    # Empty ranks contribute zero and still participate in the collective.
+    failed = (~torch.isfinite(y).all()).to(torch.int32)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    if failed.item():
+        raise RuntimeError(f"skew_rank_imbalance check failed (NaN/Inf) for T={tokens} kernel={kernel_id}")
 
 
 def _prune_by_spill_bytes(
@@ -526,13 +549,14 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                 "resolved_grid": int(attr.get("resolved_grid", 0)),
                 "resolved_ndisp": int(attr.get("resolved_ndisp", 0)),
             }
-            if hw_attrs[kid]["max_occ_per_cu"] > 0 and hw_attrs[kid]["max_occ_per_cu"] < int(meta["ctas_per_cu"]):
-                if rank == 0:
-                    print(
-                        f"[L0 prune] {kid}: occ={hw_attrs[kid]['max_occ_per_cu']} "
-                        f"< ctas_per_cu={meta['ctas_per_cu']}",
-                        flush=True,
-                    )
+            # A persistent grid with global barriers must fit concurrently, even with --no-prune.
+            occ = hw_attrs[kid]["max_occ_per_cu"]
+            if occ < int(meta["ctas_per_cu"]):
+                print(
+                    f"[rank {rank} residency] skip {kid}: max_occ_per_cu={occ} "
+                    f"< ctas_per_cu={meta['ctas_per_cu']}",
+                    flush=True,
+                )
                 continue
             active_cands.append(kid)
 
@@ -545,6 +569,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                         flush=True,
                     )
 
+        active_cands = _common_candidates(active_cands, world_size)
         hw_attrs[CPP_HEURISTIC_ID] = {
             "num_regs": 0,
             "spill_bytes": 0,
@@ -566,7 +591,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
 
             # L0 tile utilization gate (optional, overridable via --no-prune).
             if candidate_subset is not None:
-                filtered_sub = [k for k in candidate_subset if k in dispatcher.valid_metas]
+                filtered_sub = [k for k in candidate_subset if k in active_cands]
                 base_cands = filtered_sub if filtered_sub else active_cands
             else:
                 base_cands = active_cands
@@ -596,8 +621,11 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             x_skw, idx_skw, wt_skw = _make_routing_inputs(T, H, E, topk, rank, "skew_hot_expert", 20000)
             y = torch.empty((T, H), device="cuda", dtype=torch.bfloat16)
 
-            stage1_scores: Dict[str, float] = dict(cached_stage1.get((args.case_name, T), {}))
-            stage2_scores: Dict[Tuple[str, str], float] = dict(cached_stage2.get((args.case_name, T), {}))
+            # Resume must not reintroduce a kernel excluded by another rank.
+            stage1_scores = {k: v for k, v in cached_stage1.get((args.case_name, T), {}).items()
+                             if k in stage1_targets}
+            stage2_scores = {k: v for k, v in cached_stage2.get((args.case_name, T), {}).items()
+                             if k[0] in bucket_cands}
             ref_bal: Optional[torch.Tensor] = None
 
             if pending_stage1:
@@ -971,7 +999,8 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                     T, H, E, topk, rank, "skew_rank_imbalance", 30000, world_size=world_size
                 )
                 eff_T = int(x_imb.shape[0])
-                y_imb = torch.empty((eff_T, H), device="cuda", dtype=torch.bfloat16)
+                # A missing store must fail the check even when the allocator returns zeros.
+                y_imb = torch.full((eff_T, H), float("nan"), device="cuda", dtype=torch.bfloat16)
                 runner.preprocess(megamoe, x_imb, idx_imb, wt_imb, sym_buf, eff_T)
                 torch.cuda.synchronize()
                 dist.barrier()
@@ -979,9 +1008,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                 runner.launch(megamoe, y_imb, packed_weights, sym_buf, clamp, win_tactic)
                 torch.cuda.synchronize()
                 dist.barrier()
-                imb_nan = bool(eff_T > 0 and (torch.isnan(y_imb).any().item() or torch.isinf(y_imb).any().item()))
-                if imb_nan:
-                    raise RuntimeError(f"skew_rank_imbalance check failed (NaN/Inf) for T={T} kernel={win_kid}")
+                _check_imbalance_output(y_imb, T, win_kid)
 
             return best_pair
 
@@ -1052,7 +1079,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--resume", action="store_true")
     p.add_argument("--force-resume", action="store_true", help="Bypass run metadata validation on --resume")
     p.add_argument("--gemm-only", action="store_true")
-    p.add_argument("--no-prune", action="store_true")
+    p.add_argument("--no-prune", action="store_true", help=NO_PRUNE_HELP)
     p.add_argument("--adaptive-anchors", action="store_true", help="L2 sparse log-anchor + binary-search refinement")
     p.add_argument("--check-rank-imbalance", action="store_true", help="Verify winning kernel with empty-rank imbalance")
     p.add_argument("--stage2-topk", type=int, default=2)

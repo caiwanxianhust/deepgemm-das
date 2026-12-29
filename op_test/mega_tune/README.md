@@ -87,7 +87,7 @@ python3 op_test/mega_tune/driver.py \
 - `--check-rank-imbalance`：顺便测一下“某张卡分到 0 个 Token”的极端情况，确保不会卡死或出 NaN。
 - `--candidate-timeout 60`：单个候选超过 60 秒没动静就自动杀掉记为超时，然后继续测下一个。
 - `--emit-only`：不跑 GPU，直接用目录里已有的 `raw_results.csv` 重新生成 JSON 和报告。
-- `--no-prune`：关闭预筛选，把所有候选都完整测一遍。
+- `--no-prune`：关闭寄存器溢出、分块利用率和首轮性能筛选。所有 rank 仍须满足 CTA 驻留要求，以免全网格同步挂起。
 
 ### 3. 多机调优（`torchrun` + HIP Fabric）
 

@@ -53,6 +53,8 @@ from megamoe_tune.policy import (
 from aggregate_configs import aggregate_csv
 from worker_bench import (
     CSV_FIELDS,
+    _check_imbalance_output,
+    _common_candidates,
     _load_resume_state,
     _prune_by_spill_bytes,
     _select_log_anchor_indices,
@@ -539,6 +541,29 @@ class TestTuneFramework(unittest.TestCase):
                 native.assert_not_called()
                 launch(*args, **kwargs)
                 native.assert_called_once()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
+    def test_worker_rank_consistency(self):
+        import torch
+        import torch.distributed as dist
+
+        def gather(by_rank, local):
+            by_rank[:] = [local, ["b", "a", "other"]]
+
+        with patch.object(dist, "all_gather_object", gather):
+            self.assertEqual(_common_candidates(["local", "a", "b"], 2), ["a", "b"])
+            self.assertEqual(_common_candidates([], 2), [])
+
+        with patch.object(dist, "all_reduce") as reduce:
+            _check_imbalance_output(torch.empty(0, 4), 1, "empty")
+            reduce.assert_called_once()
+            for value in (float("nan"), float("inf")):
+                with self.assertRaisesRegex(RuntimeError, "kernel=local"):
+                    _check_imbalance_output(torch.tensor([value]), 1, "local")
+            # Even the empty rank must report a failure on a non-empty peer.
+            reduce.side_effect = lambda flag, op: flag.fill_(1)
+            with self.assertRaisesRegex(RuntimeError, "kernel=peer"):
+                _check_imbalance_output(torch.empty(0, 4), 1, "peer")
 
     def test_kernel_id_field_widths(self):
         template = "wfp4a8_decode.m16k128_n64x12_w8m7x6_s2x3_c4_pin5_g256"
