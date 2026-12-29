@@ -1,0 +1,42 @@
+{
+  "schema_version": 2,
+  "meta": {
+    "arch": "gfx938",
+    "num_cus": 72,
+    "quant_mode": "wfp4a8",
+    "transport": "ipc",
+    "weight_layout": "hipc_n32_tile256_bf8",
+    "buffer_layout": "wfp4a8_prefill",
+    "bucket_key": "tokens_per_rank",
+    "git_sha": "unknown",
+    "tuned_at": "2026-12-28T16:37:58Z",
+    "shape": {
+      "num_experts": 384,
+      "num_ranks": 8,
+      "num_topk": 6,
+      "hidden": 5120,
+      "intermediate_hidden": 2304
+    },
+    "num_experts": 384,
+    "num_ranks": 8,
+    "num_topk": 6,
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "capacity": 512,
+    "input_bucket": 512,
+    "return_format": "fp8",
+    "l1_ngroup": 1,
+    "scale_mode": "channelwise_fp32",
+    "extension_sha256": "3d304045d2f2f19e04467c192ab5cbf1baaaa66d0deaf6cd594b7fe559e84405"
+  },
+  "buckets": {
+    "512": {
+      "kernel_id": "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b512_fp8",
+      "launch": {
+        "num_dispatch_ctas": 7,
+        "prepull_experts": 1,
+        "pull_ctas": 20
+      }
+    }
+  }
+}

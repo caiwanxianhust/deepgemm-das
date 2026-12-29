@@ -1,0 +1,103 @@
+{
+  "schema_version": 2,
+  "meta": {
+    "arch": "gfx938",
+    "num_cus": 72,
+    "quant_mode": "wfp4a8",
+    "transport": "ipc",
+    "git_sha": "unknown",
+    "tuned_at": "2026-12-28T16:37:58Z"
+  },
+  "shape_policies": {
+    "TK6_H5120_IH2304": {
+      "rules": [
+        {
+          "max_tokens_per_rank": 128,
+          "weight_layout": "hipc_n32_tile256_bf8",
+          "buffer_layout": "decode_phased",
+          "scale_mode": "channelwise_fp32",
+          "tested_tokens_per_rank": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            32,
+            64,
+            128
+          ]
+        },
+        {
+          "max_tokens_per_rank": null,
+          "weight_layout": "hipc_n32_tile256_bf8",
+          "buffer_layout": "wfp4a8_prefill",
+          "scale_mode": "channelwise_fp32",
+          "tested_tokens_per_rank": [
+            256,
+            512,
+            1024,
+            2048,
+            4096,
+            8192
+          ]
+        }
+      ]
+    },
+    "TK8_H6144_IH2048": {
+      "rules": [
+        {
+          "max_tokens_per_rank": 128,
+          "weight_layout": "hipc_n32_tile256_bf8",
+          "buffer_layout": "decode_phased",
+          "scale_mode": "channelwise_fp32",
+          "tested_tokens_per_rank": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            32,
+            64,
+            128
+          ]
+        },
+        {
+          "max_tokens_per_rank": null,
+          "weight_layout": "hipc_n32_tile256_bf8",
+          "buffer_layout": "wfp4a8_prefill",
+          "scale_mode": "channelwise_fp32",
+          "tested_tokens_per_rank": [
+            256,
+            512,
+            1024,
+            2048,
+            4096,
+            8192
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -9,78 +9,229 @@
     "buffer_layout": "decode_phased",
     "bucket_key": "expected_tokens_per_expert",
     "empty_rank_policy": "capacity_expected",
-    "git_sha": "74ee217",
-    "tuned_at": "2026-12-24T09:24:00Z",
+    "git_sha": "unknown",
+    "tuned_at": "2026-12-29T15:37:47Z",
     "shape": {
       "num_experts": 384,
       "num_ranks": 8,
       "num_topk": 6,
       "hidden": 5120,
       "intermediate_hidden": 2304
-    },
-    "extension_sha256": "acbce3de5ecb0ebea17759165f4d89c221706e277b523304ecc5cc9546240334"
+    }
   },
   "buckets": {
     "0.125": {
-      "kernel_id": "wfp4a8_decode.m16k128_n256x128_w4_s2_c4",
-      "launch": {},
+      "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+      "launch": {
+        "fused_preprocess": 1
+      },
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
-          "launch": {}
+          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+          "launch": {
+            "fused_preprocess": 1
+          }
         }
       ]
     },
     "0.25": {
-      "kernel_id": "wfp4a8_decode.m16k128_n256x128_w4_s2_c4",
-      "launch": {},
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "launch": {
+        "fused_preprocess": 1
+      },
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {
+            "fused_preprocess": 1
+          }
+        }
+      ]
+    },
+    "0.375": {
+      "kernel_id": "wfp4a8_decode.m16k128_n512x128_w4_s2_c4",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
           "launch": {}
         }
       ]
     },
     "0.5": {
-      "kernel_id": "wfp4a8_decode.m16k128_n256x128_w4_s2_c4",
-      "launch": {},
+      "kernel_id": "wfp4a8_decode.m16k128_n512x128_w4_s2_c4",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {
+            "fused_preprocess": 1
+          }
+        }
+      ]
+    },
+    "0.625": {
+      "kernel_id": "wfp4a8_decode.m16k128_n512x128_w4_s2_c4",
+      "launch": {
+        "fused_preprocess": 1
+      },
       "fallbacks": [
         {
           "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
-          "launch": {}
+          "launch": {
+            "fused_preprocess": 1,
+            "split_k_threshold": -1
+          }
+        }
+      ]
+    },
+    "0.75": {
+      "kernel_id": "wfp4a8_decode.m16k128_n512x128_w4_s2_c4",
+      "launch": {}
+    },
+    "0.875": {
+      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "launch": {
+            "fused_preprocess": 1
+          }
         }
       ]
     },
     "1.0": {
-      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
       "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c4",
+          "launch": {
+            "fused_preprocess": 1
+          }
+        }
+      ]
+    },
+    "1.125": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x128_w4_s2_c4",
           "launch": {}
-        },
+        }
+      ]
+    },
+    "1.25": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n256x256_w4_s2_c4",
+          "launch": {}
+        }
+      ]
+    },
+    "1.375": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w4_s2_c4",
+          "launch": {}
+        }
+      ]
+    },
+    "1.5": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
         {
           "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
-          "launch": {}
+          "launch": {
+            "fused_preprocess": 1
+          }
+        }
+      ]
+    },
+    "1.625": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
+      "launch": {
+        "fused_preprocess": 1
+      },
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+          "launch": {
+            "fused_preprocess": 1,
+            "split_k_threshold": -1
+          }
+        }
+      ]
+    },
+    "1.75": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n256x256_w4_s2_c4",
+          "launch": {
+            "fused_preprocess": 1
+          }
+        }
+      ]
+    },
+    "1.875": {
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
+          "launch": {
+            "fused_preprocess": 1
+          }
         }
       ]
     },
     "2.0": {
-      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
       "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
-          "launch": {}
-        },
-        {
           "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
-          "launch": {}
+          "launch": {
+            "fused_preprocess": 1
+          }
         }
       ]
     },
     "4.0": {
-      "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
+      "launch": {},
+      "fallbacks": [
+        {
+          "kernel_id": "wfp4a8_decode.m32k128_n512x512_w8_s2_c2",
+          "launch": {}
+        }
+      ]
+    },
+    "8.0": {
+      "kernel_id": "wfp4a8_decode.m64k128_n512x512_w8_s2_c2",
       "launch": {},
       "fallbacks": [
         {
@@ -88,31 +239,17 @@
           "launch": {}
         },
         {
-          "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c3",
-          "launch": {}
-        }
-      ]
-    },
-    "8.0": {
-      "kernel_id": "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
-      "launch": {},
-      "fallbacks": [
-        {
           "kernel_id": "wfp4a8_decode.m32k128_n512x512_w8_s2_c2",
-          "launch": {}
-        },
-        {
-          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
           "launch": {}
         }
       ]
     },
     "16.0": {
-      "kernel_id": "wfp4a8_decode.m32k128_n512x512_w8_s2_c2",
+      "kernel_id": "wfp4a8_decode.m64k128_n512x512_w8_s2_c2",
       "launch": {},
       "fallbacks": [
         {
-          "kernel_id": "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
+          "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
           "launch": {}
         },
         {
@@ -122,16 +259,6 @@
       ]
     },
     "32.0": {
-      "kernel_id": "wfp4a8_decode.m48k128_n512x512_w8_s2_c2",
-      "launch": {},
-      "fallbacks": [
-        {
-          "kernel_id": "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
-          "launch": {}
-        }
-      ]
-    },
-    "64.0": {
       "kernel_id": "wfp4a8_decode.m64k128_n512x512_w8_s2_c2",
       "launch": {},
       "fallbacks": [
@@ -140,6 +267,10 @@
           "launch": {}
         }
       ]
+    },
+    "64.0": {
+      "kernel_id": "wfp4a8_decode.m64k128_n512x512_w8_s2_c2",
+      "launch": {}
     }
   }
 }
