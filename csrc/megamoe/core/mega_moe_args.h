@@ -68,6 +68,7 @@ struct Wfp4a8DecodeExtraLaunch {
     int32_t overlap_threshold  = 0;   // 0 = default (512 total_source_tokens)
     int32_t pull_blocks        = 0;   // 0 = default (48 pull CTAs)
     int32_t split_k_threshold  = 0;   // 0 = auto post-Push L1 Split-K=2 gate, <0 = disabled, >0 = explicit total_l1 max
+    int32_t fused_preprocess   = -1;  // -1 = caller default, 0 = force sep, 1 = force fused (when x_bf16 != nullptr)
 };
 
 struct Wfp4a8PrefillExtraLaunch {

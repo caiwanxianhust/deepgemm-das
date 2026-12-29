@@ -201,11 +201,18 @@ class TestTuneFramework(unittest.TestCase):
         rules = data["shape_policies"][f"TK{TK}_H{H}_IH{IH}"]["rules"]
         tested_tokens = rules[0]["tested_tokens_per_rank"]
         self.assertEqual(tested_tokens, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512])
-        for cap in tested_tokens:
-            contract = resolve_init_contract(**policy_args, num_max_tokens_per_rank=cap)
-            self.assertEqual(contract.weight_layout, "hipc_n32_tile256_bf8")
-            self.assertEqual(contract.buffer_layout, "decode_phased")
-            self.assertEqual(contract.scale_mode, "channelwise_fp32")
+        # Test base init_policy.json in isolation so a tuned init_policy_CU*.json override
+        # with a tighter crossover does not break this fallback contract test.
+        with tempfile.TemporaryDirectory() as iso_tmp:
+            iso_root = Path(iso_tmp)
+            iso_pol = iso_root / policy_file.relative_to(config_root)
+            iso_pol.parent.mkdir(parents=True)
+            iso_pol.write_text(policy_file.read_text(encoding="utf-8"), encoding="utf-8")
+            for cap in tested_tokens:
+                contract = resolve_init_contract(**policy_args, config_root=iso_root, num_max_tokens_per_rank=cap)
+                self.assertEqual(contract.weight_layout, "hipc_n32_tile256_bf8")
+                self.assertEqual(contract.buffer_layout, "decode_phased")
+                self.assertEqual(contract.scale_mode, "channelwise_fp32")
         # Above Decode cutoff, init_policy.json automatically selects wfp4a8_prefill.
         auto_pre = resolve_init_contract(**policy_args, num_max_tokens_per_rank=513)
         self.assertEqual(auto_pre.buffer_layout, "wfp4a8_prefill")
@@ -1022,6 +1029,12 @@ class TestTuneFramework(unittest.TestCase):
         self.assertTrue(disp._launch_is_supported(kid, {"split_k_threshold": 144}))
         self.assertFalse(disp._launch_is_supported(kid, {"split_k_threshold": -2}))
         self.assertFalse(disp._launch_is_supported(kid, {"split_k_threshold": True}))
+        self.assertTrue(disp._launch_is_supported(kid, {"fused_preprocess": -1}))
+        self.assertTrue(disp._launch_is_supported(kid, {"fused_preprocess": 0}))
+        self.assertTrue(disp._launch_is_supported(kid, {"fused_preprocess": 1}))
+        self.assertFalse(disp._launch_is_supported(kid, {"fused_preprocess": -2}))
+        self.assertFalse(disp._launch_is_supported(kid, {"fused_preprocess": 2}))
+        self.assertFalse(disp._launch_is_supported(kid, {"fused_preprocess": True}))
         self.assertFalse(disp._launch_is_supported(kid, {"overlap_threshold": 256, "pull_blocks": 48}))
         self.assertFalse(disp._launch_is_supported(kid, {"pull_blocks": 288}))
         self.assertFalse(disp._launch_is_supported(kid, {"pull_blocks": -1}))

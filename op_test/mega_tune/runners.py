@@ -185,8 +185,23 @@ class Wfp4a8DecodeRunner(MegaMoeRunner):
         sym_buf: Any,
         clamp: float,
         tactic: Optional[Any],
+        inputs: Optional[Tuple[Any, ...]] = None,
     ) -> None:
         w1_pair, w2_pair = packed_weights
+        fused = (
+            inputs is not None
+            and tactic is not None
+            and isinstance(getattr(tactic, "launch", None), dict)
+            and tactic.launch.get("fused_preprocess") == 1
+        )
+        if fused:
+            x_bf16, topk_idx, topk_weights = inputs
+            megamoe.fp8_mega_moe(
+                y, w1_pair, w2_pair, sym_buf,
+                activation_clamp=clamp, mode="wfp4a8", tactic=tactic,
+                x_bf16=x_bf16, topk_idx=topk_idx, topk_weights=topk_weights,
+            )
+            return
         megamoe.wfp4a8_mega_moe(y, w1_pair, w2_pair, sym_buf, activation_clamp=clamp, tactic=tactic)
 
 

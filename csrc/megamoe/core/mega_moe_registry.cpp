@@ -460,6 +460,9 @@ LaunchConfig build_launch_config_from_dict(const std::string& quant_mode,
         if (rt_dict.contains("split_k_threshold")) {
             extra.split_k_threshold = pybind11::cast<int32_t>(rt_dict["split_k_threshold"]);
         }
+        if (rt_dict.contains("fused_preprocess")) {
+            extra.fused_preprocess = pybind11::cast<int32_t>(rt_dict["fused_preprocess"]);
+        }
         cfg.extra = extra;
     } else {
         cfg.extra = NoExtraLaunch{};
@@ -502,6 +505,9 @@ pybind11::dict launch_config_to_dict(const LaunchConfig& cfg) {
         }
         if (wfp->split_k_threshold != 0) {
             d["split_k_threshold"] = wfp->split_k_threshold;
+        }
+        if (wfp->fused_preprocess >= 0) {
+            d["fused_preprocess"] = wfp->fused_preprocess;
         }
     }
     return d;

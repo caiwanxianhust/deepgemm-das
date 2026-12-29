@@ -65,6 +65,8 @@ _LAUNCH_KEY_ALIASES: Dict[str, str] = {
     "pull_blocks": "pull_blocks",
     "sk_th": "split_k_threshold",
     "split_k_threshold": "split_k_threshold",
+    "fused_pre": "fused_preprocess",
+    "fused_preprocess": "fused_preprocess",
 }
 
 
@@ -228,10 +230,13 @@ class MegaMoeDispatcher:
         if self.contract.quant_mode == "wfp4a8" and self.contract.buffer_layout == "decode_phased":
             # Push has no pull/compute split, but supports optional split_k_threshold (-1=off, 0=auto, >0=explicit).
             for key, value in launch.items():
-                if key not in ("ctas_per_cu", "grid_size", "split_k_threshold") or type(value) is not int:
+                if key not in ("ctas_per_cu", "grid_size", "split_k_threshold", "fused_preprocess") or type(value) is not int:
                     return False
                 if key == "split_k_threshold":
                     if not -1 <= value <= 0x7fffffff:
+                        return False
+                elif key == "fused_preprocess":
+                    if value not in (-1, 0, 1):
                         return False
                 elif not 0 <= value <= 0x7fffffff:
                     return False

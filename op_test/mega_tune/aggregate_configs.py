@@ -382,6 +382,8 @@ def _select_with_hysteresis(
             "tokens": int(chosen_row["tokens"]),
             "epe": epe,
             "kernel_id": chosen_row["kernel_id"],
+            "bal_us": float(chosen_row["med_balanced_ms"]) * 1e3 if chosen_row.get("med_balanced_ms") else None,
+            "skew_us": float(chosen_row["med_skew_ms"]) * 1e3 if chosen_row.get("med_skew_ms") else None,
             "score_us": chosen_score * 1e3,
             "base_us": (base_score * 1e3) if base_score is not None else None,
             "speedup": speedup,
@@ -622,15 +624,17 @@ def aggregate_csv(
             default_buckets_pool[(arch, num_cus, qmode, transport, wlayout, blayout)].append(buckets)
 
         md_lines.append(f"## {qmode} `{exact_path.stem}` ({arch}, {transport})\n")
-        md_lines.append("| Tokens | Exp Tok/Exp | Selected `kernel_id` | Tuned (us) | C++ Heuristic (us) | Speedup |")
-        md_lines.append("| ---: | ---: | :--- | ---: | ---: | ---: |")
+        md_lines.append("| Tokens | Exp Tok/Exp | Selected `kernel_id` | Balanced (us) | Skew (us) | Score (us) | C++ Heuristic (us) | Speedup |")
+        md_lines.append("| ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |")
         for rr in rep_rows:
+            bal_s = f"{rr['bal_us']:.1f}" if rr.get("bal_us") is not None else "-"
+            skw_s = f"{rr['skew_us']:.1f}" if rr.get("skew_us") is not None else "-"
             score_s = f"{rr['score_us']:.1f}" if rr["score_us"] is not None else "-"
             base_s = f"{rr['base_us']:.1f}" if rr["base_us"] is not None else "-"
             sp_s = f"{rr['speedup']:.3f}x" if rr["speedup"] is not None else "N/A"
             md_lines.append(
                 f"| {rr['tokens']} | {rr['epe']:.3f} | `{rr['kernel_id']}` | "
-                f"{score_s} | {base_s} | {sp_s} |"
+                f"{bal_s} | {skw_s} | {score_s} | {base_s} | {sp_s} |"
             )
         md_lines.append("")
 

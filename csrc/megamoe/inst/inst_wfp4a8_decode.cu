@@ -102,7 +102,7 @@ struct Wfp4a8DecodeWrapper {
     }
 
     static std::vector<LaunchAxis> suggest_launch_axes(int /*num_cus*/,
-                                                       int /*num_tokens*/,
+                                                       int num_tokens,
                                                        int /*epr*/) {
         std::vector<LaunchAxis> axes;
         if constexpr (Tile::kBM == 16 && Tile::kL1BN == 512 && Tile::kCTAsPerCU <= 2) {
@@ -116,6 +116,17 @@ struct Wfp4a8DecodeWrapper {
                 cfg.extra = extra;
                 axis.candidates.push_back(cfg);
             }
+            axes.push_back(std::move(axis));
+        }
+        if (num_tokens > 0 && num_tokens <= 64) {
+            LaunchAxis axis;
+            axis.axis_name = "fused_preprocess";
+            // Stage 1 times sep (0); Stage 2 compares fused (1) end-to-end.
+            LaunchConfig cfg;
+            Wfp4a8DecodeExtraLaunch extra;
+            extra.fused_preprocess = 1;
+            cfg.extra = extra;
+            axis.candidates.push_back(cfg);
             axes.push_back(std::move(axis));
         }
         return axes;
@@ -174,6 +185,7 @@ struct Wfp4a8DecodeWrapper {
         if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
             if (wfp->overlap_threshold != 0 || wfp->pull_blocks != 0) return false;
             if (wfp->split_k_threshold < -1) return false;
+            if (wfp->fused_preprocess < -1 || wfp->fused_preprocess > 1) return false;
         }
         return rt.num_dispatch_ctas == 0;
     }
@@ -188,9 +200,12 @@ struct Wfp4a8DecodeWrapper {
             ? rt.grid_size
             : num_cus * static_cast<int>(Tile::kCTAsPerCU);
         int split_k_thresh = 0;
+        int fused_pre = -1;
         if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
             split_k_thresh = wfp->split_k_threshold;
+            fused_pre = wfp->fused_preprocess;
         }
+        const bool use_fused = (fused_pre != 0) && (args.x_bf16 != nullptr);
         launch_with_residency_check(
             kernel_ptr(),
             grid_blocks,
@@ -213,9 +228,9 @@ struct Wfp4a8DecodeWrapper {
             args.num_max_tokens_per_rank,
             args.activation_clamp,
             args.fast_math,
-            args.x_bf16,
-            args.topk_idx,
-            args.topk_weights,
+            use_fused ? args.x_bf16 : nullptr,
+            use_fused ? args.topk_idx : nullptr,
+            use_fused ? args.topk_weights : nullptr,
             args.topk_idx_i64,
             args.topk_weights_bf16,
             split_k_thresh,

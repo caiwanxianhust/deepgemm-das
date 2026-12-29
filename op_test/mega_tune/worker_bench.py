@@ -448,6 +448,8 @@ def _time_candidate_hip_graph(
     clamp: float,
     cache_mode: str,
     l2_flush_buf: Optional[torch.Tensor],
+    inputs: Optional[Tuple[Any, ...]] = None,
+    include_preprocess: bool = False,
 ) -> float:
     """Capture single fused kernel call in HIP Graph and return cross-rank MAX latency (ms).
 
@@ -460,14 +462,29 @@ def _time_candidate_hip_graph(
 
     import deepgemm.mega as megamoe
 
+    is_fused = (
+        inputs is not None
+        and tactic is not None
+        and isinstance(getattr(tactic, "launch", None), dict)
+        and tactic.launch.get("fused_preprocess") == 1
+    )
+
+    def _run_once():
+        if is_fused:
+            runner.launch(megamoe, y, packed_weights, sym_buf, clamp, tactic, inputs=inputs)
+        else:
+            if include_preprocess and inputs is not None:
+                runner.preprocess(megamoe, inputs[0], inputs[1], inputs[2], sym_buf, int(inputs[0].shape[0]))
+            runner.launch(megamoe, y, packed_weights, sym_buf, clamp, tactic)
+
     for _ in range(max(2, warmup)):
-        runner.launch(megamoe, y, packed_weights, sym_buf, clamp, tactic)
+        _run_once()
     torch.cuda.synchronize()
     dist.barrier()
 
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        runner.launch(megamoe, y, packed_weights, sym_buf, clamp, tactic)
+        _run_once()
     torch.cuda.synchronize()
     dist.barrier()
 
@@ -873,10 +890,13 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                 "stage": "stage1_l1_quick",
                                 "start_ts": time.time(),
                             })
+                        use_e2e_pre = (args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased" and T <= 64)
                         quick_ms[kid] = _time_candidate_hip_graph(
                             runner, y, packed_weights, sym_buf, tactic,
                             warmup=2, iters=6, clamp=clamp,
                             cache_mode="warm", l2_flush_buf=None,
+                            inputs=(x_bal, idx_bal, wt_bal) if use_e2e_pre else None,
+                            include_preprocess=use_e2e_pre,
                         )
                     best_q = min(quick_ms.values())
                     kept_kids = {
@@ -919,10 +939,13 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                         "stage": f"stage1_{dist_name}_rep{rep}",
                                         "start_ts": time.time(),
                                     })
+                                use_e2e_pre = (args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased" and T <= 64)
                                 ms = _time_candidate_hip_graph(
                                     runner, y, packed_weights, sym_buf, tactic,
                                     warmup=args.warmup, iters=args.iters, clamp=clamp,
                                     cache_mode=args.cache_mode, l2_flush_buf=l2_flush_buf,
+                                    inputs=(x_in, idx_in, wt_in) if use_e2e_pre else None,
+                                    include_preprocess=use_e2e_pre,
                                 )
                                 sample_map[kid].append(ms)
 
@@ -1002,6 +1025,8 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                         }
                         if args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased":
                             stage1_defaults["split_k_threshold"] = 0
+                            if T <= 64:
+                                stage1_defaults["fused_preprocess"] = 0
 
                     for axis in axes:
                         best_axis_launch = dict(anchor_launch)
@@ -1041,7 +1066,10 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                     "start_ts": time.time(),
                                 })
                             y.zero_()
-                            runner.launch(megamoe, y, packed_weights, sym_buf, clamp, tactic)
+                            runner.launch(
+                                megamoe, y, packed_weights, sym_buf, clamp, tactic,
+                                inputs=(x_bal, idx_bal, wt_bal) if (args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased") else None,
+                            )
                             torch.cuda.synchronize()
                             dist.barrier()
                             passed, min_cos, worst_rel_l2, worst_abs = _eval_distributed_accuracy(
@@ -1097,10 +1125,13 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                             "stage": f"stage2_{axis['axis_name']}_{dist_name}_rep{rep}",
                                             "start_ts": time.time(),
                                         })
+                                    use_e2e_pre = (args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased" and T <= 64)
                                     buf.append(_time_candidate_hip_graph(
                                         runner, y, packed_weights, sym_buf, tactic,
                                         warmup=args.warmup, iters=args.iters, clamp=clamp,
                                         cache_mode=args.cache_mode, l2_flush_buf=l2_flush_buf,
+                                        inputs=(x_in, idx_in, wt_in) if use_e2e_pre else None,
+                                        include_preprocess=use_e2e_pre,
                                     ))
                             med_bal = statistics.median(s2_bal)
                             med_skw = statistics.median(s2_skw)
