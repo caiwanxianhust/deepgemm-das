@@ -1205,5 +1205,138 @@ class TestTuneFramework(unittest.TestCase):
         self.assertEqual(c_no_pol.buffer_layout, c_with_pol.buffer_layout)
         self.assertEqual(c_with_pol.buffer_layout, "decode_phased")
 
+    def test_autotune_framework_hardening(self):
+        import subprocess
+        import driver as tune_driver
+        import worker_bench as wb
+        from runners import Wfp4a8DecodeRunner
+        from deepgemm.mega.tune import MoeTactic
+        from deepgemm.mega.tune.policy import (
+            WFP4A8_DECODE_MAX_TOKENS,
+            WFP4A8_FUSED_PREPROCESS_MAX_TOKENS,
+        )
+
+        # 1) Single-source constants & fused_preprocess fail-fast without inputs
+        self.assertEqual(WFP4A8_DECODE_MAX_TOKENS, 512)
+        self.assertEqual(WFP4A8_FUSED_PREPROCESS_MAX_TOKENS, 64)
+        self.assertEqual(wb.WFP4A8_FUSED_PREPROCESS_MAX_TOKENS, 64)
+        runner = Wfp4a8DecodeRunner()
+        fused_tactic = MoeTactic(kernel_id="k", launch={"fused_preprocess": 1})
+        with self.assertRaisesRegex(ValueError, "requires inputs"):
+            runner.launch(Mock(), Mock(), (Mock(), Mock()), Mock(), 10.0, fused_tactic, inputs=None)
+
+        # 2) _sample_cv helper
+        self.assertEqual(wb._sample_cv([1.0]), 0.0)
+        self.assertAlmostEqual(wb._sample_cv([1.0, 1.0, 1.0]), 0.0)
+        self.assertGreater(wb._sample_cv([1.0, 1.5, 2.0]), 0.2)
+
+        # 3) VRAM idle guard rejects low-util GPU with high VRAM used
+        smi_vram_busy = (
+            "HCU[0] : HCU use (%): 1.4\n"
+            "HCU[0] : vram Total Memory (MiB): 98288\n"
+            "HCU[0] : vram Total Used Memory (MiB): 8147\n"
+        )
+        self.assertEqual(tune_driver._parse_gpu_vram_mib(smi_vram_busy), {0: 8147.0})
+        with patch.dict(os.environ, HIP_VISIBLE_DEVICES="0"), patch.object(tune_driver.time, "sleep"), \
+                patch.object(tune_driver.subprocess, "check_output", return_value=smi_vram_busy):
+            with self.assertRaisesRegex(RuntimeError, "vram > 2048 MiB"):
+                tune_driver._check_gpus_idle(1, False, max_vram_mib=2048.0)
+            tune_driver._check_gpus_idle(1, False, max_vram_mib=0.0)
+
+        # 4) Watchdog handles TimeoutExpired on proc.wait after SIGKILL cleanly
+        with tempfile.TemporaryDirectory() as td, patch.object(tune_driver.os, "killpg"), \
+                patch.object(tune_driver.time, "sleep"), \
+                patch.object(tune_driver.time, "monotonic", side_effect=[0.0, 1.0, 4.0]):
+            hb_path = Path(td) / "hb.json"
+            hb_path.write_text(json.dumps({
+                "case_name": "c", "start_ts": 1, "stage": "stage1_acc", "kernel_id": "k", "tokens": 8,
+            }))
+            proc = Mock(pid=999)
+            proc.poll.return_value = None
+            proc.wait.side_effect = subprocess.TimeoutExpired(cmd="worker", timeout=10)
+            args = Mock(startup_timeout=3, candidate_timeout=2)
+            hb = tune_driver._watch_worker(proc, hb_path, "c", args)
+            self.assertEqual(hb["kernel_id"], "k")
+
+        # 5) partial_run protects DEFAULT/init_policy, skip_bad_rows tolerates bad row,
+        #    NOISY badge emitted for high CV, and mismatched includes_preprocess skipped in crossover
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            csv_path = root / "raw.csv"
+            rep_path = root / "report.md"
+            rows = [
+                _make_row(64, "__cpp_heuristic__", 0.50, bal_cv=0.01, skew_cv=0.01, includes_preprocess=1),
+                _make_row(64, "wfp4a8_decode.m64k128_n512x512_w8_s2_c2", 0.45, bal_cv=0.12, skew_cv=0.02, includes_preprocess=1),
+                dict(
+                    _make_row(64, _prefill_id(512), 0.40, buffer_layout=WFP4A8_PREFILL,
+                              capacity=64, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
+                ),
+                dict(
+                    _make_row(256, "__cpp_heuristic__", 0.70, bal_cv=0.01, skew_cv=0.01, includes_preprocess=0),
+                ),
+                dict(
+                    _make_row(256, "wfp4a8_decode.m64k128_n512x512_w8_s2_c2", 0.65, bal_cv=0.01, skew_cv=0.01, includes_preprocess=0),
+                ),
+                dict(
+                    _make_row(256, "__cpp_heuristic__", 0.70, buffer_layout=WFP4A8_PREFILL,
+                              capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
+                ),
+                dict(
+                    _make_row(256, _prefill_id(512), 0.58, buffer_layout=WFP4A8_PREFILL,
+                              capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
+                ),
+                # Malformed prefill row (capacity not multiple of 64)
+                dict(
+                    _make_row(256, _prefill_id(512), 0.50, buffer_layout=WFP4A8_PREFILL,
+                              capacity=100, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
+                ),
+            ]
+            _write_csv(csv_path, rows)
+            with self.assertRaises(ValueError):
+                aggregate_csv(csv_path, root, require_baseline=False)
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                paths_partial = aggregate_csv(
+                    csv_path, root, require_baseline=False, report_path=rep_path,
+                    skip_bad_rows=True, partial_run=True,
+                )
+            self.assertFalse(any("DEFAULT_CU" in p.name or "init_policy_CU" in p.name for p in paths_partial))
+            self.assertTrue(any("mismatched includes_preprocess" in str(w.message) for w in caught))
+            self.assertTrue(any("Skipping malformed CSV row" in str(w.message) for w in caught))
+            rep_text = rep_path.read_text(encoding="utf-8")
+            self.assertIn("NOISY cv=0.12", rep_text)
+            self.assertIn("skipped 1 malformed CSV row", rep_text)
+
+        # 6) Python _launch_is_supported <-> C++ build_mega_moe_launch_config parity for WFP4A8 Decode
+        if hasattr(_C, "build_mega_moe_launch_config"):
+            meta = {"handle": 0, "bm": 32, "ctas_per_cu": 2, "supported_ndisp": []}
+            contract = InitContract("wfp4a8", "hipc_n32_tile256_bf8", "decode_phased", "ipc", "channelwise_fp32")
+            disp = MegaMoeDispatcher(
+                arch=ARCH, num_cus=NUM_CUS, contract=contract,
+                num_experts=E, num_ranks=EP, num_topk=TK, hidden=H, intermediate_hidden=IH,
+                num_max_tokens_per_rank=128, pool_tokens=0, ring_pool_tokens=0,
+                kernel_metas={"wfp4a8_decode.m32k128_n512x256_w8_s2_c2": meta},
+                build_launch_config=_C.build_mega_moe_launch_config,
+                config_root=Path("/nonexistent_cfg"),
+            )
+            for launch, expected_ok in (
+                ({}, True),
+                ({"split_k_threshold": 0, "fused_preprocess": 1}, True),
+                ({"split_k_threshold": -1, "fused_preprocess": 0}, True),
+                ({"fused_preprocess": 2}, False),
+                ({"fused_preprocess": -2}, False),
+                ({"num_dispatch_ctas": 4}, False),
+            ):
+                py_ok = disp._launch_is_supported("wfp4a8_decode.m32k128_n512x256_w8_s2_c2", launch)
+                self.assertEqual(py_ok, expected_ok, f"launch={launch}")
+                if expected_ok:
+                    cfg = _C.build_mega_moe_launch_config("wfp4a8", launch)
+                    self.assertIsNotNone(cfg)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

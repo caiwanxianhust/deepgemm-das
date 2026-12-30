@@ -23,7 +23,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import yaml
@@ -77,17 +77,50 @@ def _parse_gpu_util(output: str) -> Dict[int, float]:
     return values
 
 
+def _parse_gpu_vram_mib(output: str) -> Dict[int, float]:
+    """Parse per-device VRAM used (MiB) from rocm-smi / hy-smi --showmeminfo vram output."""
+    values: Dict[int, float] = {}
+    for line in output.splitlines():
+        match = re.search(
+            r"(?:HCU|GPU)\s*\[(\d+)\].*?vram Total Used Memory\s*\((MiB|B|KiB|GiB)\)\s*:\s*([\d.]+)\s*$",
+            line,
+            re.IGNORECASE,
+        )
+        if not match:
+            continue
+        device, unit, raw_val = match.groups()
+        val = float(raw_val)
+        unit_l = unit.lower()
+        if unit_l == "b":
+            val /= (1024.0 * 1024.0)
+        elif unit_l == "kib":
+            val /= 1024.0
+        elif unit_l == "gib":
+            val *= 1024.0
+        if val < 0 or int(device) in values:
+            raise ValueError("invalid or duplicate VRAM reading")
+        values[int(device)] = val
+    return values
+
+
 def _sample_gpu_util(target_ids: List[int]) -> Dict[int, float]:
+    util, _ = _sample_gpu_state(target_ids)
+    return util
+
+
+def _sample_gpu_state(target_ids: List[int]) -> Tuple[Dict[int, float], Dict[int, float]]:
     errors = []
-    for tool, default, flags in (("rocm-smi", "/opt/dtk/bin/rocm-smi", ["--showuse"]),
-                                 ("hy-smi", "/opt/hyhal/bin/hy-smi", [])):
+    for tool, default, flags in (
+        ("rocm-smi", "/opt/dtk/bin/rocm-smi", ["--showuse", "--showmeminfo", "vram"]),
+        ("hy-smi", "/opt/hyhal/bin/hy-smi", ["--showuse", "--showmeminfo", "vram"]),
+    ):
         cmd = [shutil.which(tool) or default, *flags]
         try:
             out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=10)
             values = _parse_gpu_util(out)
             missing = sorted(set(target_ids) - values.keys())
             if not missing:
-                return values
+                return values, _parse_gpu_vram_mib(out)
             errors.append(f"{tool}: no utilization for {missing}")
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             errors.append(f"{tool}: {exc}")
@@ -95,7 +128,12 @@ def _sample_gpu_util(target_ids: List[int]) -> Dict[int, float]:
                        "--skip-idle-check. " + ". ".join(errors))
 
 
-def _check_gpus_idle(num_ranks: int, wait_idle: bool, max_util: float = 5.0) -> None:
+def _check_gpus_idle(
+    num_ranks: int,
+    wait_idle: bool,
+    max_util: float = 5.0,
+    max_vram_mib: float = 2048.0,
+) -> None:
     vis = os.environ.get("HIP_VISIBLE_DEVICES", "").strip()
     ids = vis.split(",")[:num_ranks] if vis else [str(i) for i in range(num_ranks)]
     if not all(i.strip().isdigit() for i in ids) or len(set(map(int, ids))) != num_ranks:
@@ -103,18 +141,28 @@ def _check_gpus_idle(num_ranks: int, wait_idle: bool, max_util: float = 5.0) -> 
     target_ids = list(map(int, ids))
     deadline = time.monotonic() + 600.0
     while True:
-        s1 = _sample_gpu_util(target_ids)
+        s1, v1 = _sample_gpu_state(target_ids)
         time.sleep(2.0)
-        s2 = _sample_gpu_util(target_ids)
+        s2, v2 = _sample_gpu_state(target_ids)
         busy = [(i, max(s1[i], s2[i])) for i in target_ids if max(s1[i], s2[i]) > max_util]
-        if not busy:
+        busy_vram = [
+            (i, round(max(v1.get(i, 0.0), v2.get(i, 0.0)), 1))
+            for i in target_ids
+            if max_vram_mib > 0 and max(v1.get(i, 0.0), v2.get(i, 0.0)) > max_vram_mib
+        ]
+        if not busy and not busy_vram:
             return
         if not wait_idle or time.monotonic() >= deadline:
+            reasons = []
+            if busy:
+                reasons.append(f"util > {max_util}%: {busy}")
+            if busy_vram:
+                reasons.append(f"vram > {max_vram_mib:.0f} MiB: {busy_vram}")
             raise RuntimeError(
-                f"Target GPUs are not idle (util > {max_util}%): {busy}. "
+                f"Target GPUs are not idle ({'; '.join(reasons)}). "
                 "Wait for idle GPUs, pass --wait-gpu-idle, or pass --skip-idle-check."
             )
-        print(f"[driver] waiting for idle GPUs (busy={busy})...", flush=True)
+        print(f"[driver] waiting for idle GPUs (busy={busy}, busy_vram={busy_vram})...", flush=True)
         time.sleep(5.0)
 
 
@@ -181,7 +229,14 @@ def _watch_worker(proc, hb_path: Path, case_name: str, args: argparse.Namespace)
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                print(
+                    f"[driver] WARNING: timed out waiting for killed process group pid={proc.pid} "
+                    f"(case={case_name})",
+                    flush=True,
+                )
             if hb is None or stage in ("prepare", "shutdown"):
                 raise RuntimeError(f"Worker timeout after {timeout}s for {case_name} during {stage} "
                                    "(no active candidate heartbeat)")
@@ -273,7 +328,7 @@ def expand_unified_cases(
     all Decode tables, Prefill CAP tables, and the crossover ``init_policy_CU<cu>.json``.
     """
     from runners import WFP4A8_PREFILL as WFP4A8_PREFILL_BUFFER_LAYOUT
-    WFP4A8_DECODE_MAX_TOKENS = 512
+    from deepgemm.mega.tune.policy import WFP4A8_DECODE_MAX_TOKENS
 
     qmode = str(cfg.get("quant_mode", ""))
     top_layout = str(cfg.get("buffer_layout", "decode_phased"))
@@ -354,6 +409,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--resume", action="store_true")
     p.add_argument("--force-resume", action="store_true")
     p.add_argument("--allow-missing-baseline", action="store_true")
+    p.add_argument(
+        "--allow-partial-shared-overwrite",
+        action="store_true",
+        help="Allow --only-cases aggregation to overwrite shared DEFAULT and init_policy JSONs",
+    )
+    p.add_argument("--max-idle-vram-mib", type=float, default=2048.0,
+                   help="Reject GPUs with used VRAM above this MiB threshold during idle check (<=0 disables)")
     p.add_argument("--emit-only", action="store_true", help="Skip GPU runs; only aggregate existing CSV")
     p.add_argument("--skip-aggregate", action="store_true")
     p.add_argument("--wait-gpu-idle", action="store_true")
@@ -373,8 +435,8 @@ def main() -> None:
     csv_path = out_dir / "raw_results.csv"
     hb_path = out_dir / "heartbeat.json"
 
+    only_set = {x.strip() for x in args.only_cases.split(",") if x.strip()}
     if not args.emit_only:
-        only_set = {x.strip() for x in args.only_cases.split(",") if x.strip()}
         expanded_all = expand_unified_cases(cfg, list(cfg["cases"]))
         selected_cases = [
             c for c in expanded_all
@@ -391,7 +453,7 @@ def main() -> None:
             assert_no_tactic_env_overrides(str(cfg["quant_mode"]), layout)
         if not args.skip_idle_check and selected_cases:
             max_ranks = max(int(c["num_ranks"]) for c in selected_cases)
-            _check_gpus_idle(max_ranks, wait_idle=args.wait_gpu_idle)
+            _check_gpus_idle(max_ranks, wait_idle=args.wait_gpu_idle, max_vram_mib=args.max_idle_vram_mib)
 
         for idx, case in enumerate(selected_cases):
             args.base_port += idx * 10
@@ -399,12 +461,14 @@ def main() -> None:
 
     if not args.skip_aggregate and csv_path.is_file():
         report_md = out_dir / "tune_report.md"
+        partial_run = bool(only_set and not args.allow_partial_shared_overwrite)
         paths = aggregate_csv(
             csv_path=csv_path,
             config_root=Path(args.config_root),
             min_gain=args.min_gain,
             require_baseline=not args.allow_missing_baseline,
             report_path=report_md,
+            partial_run=partial_run,
         )
         print(f"[driver] aggregated {len(paths)} JSON configs; report -> {report_md}", flush=True)
 

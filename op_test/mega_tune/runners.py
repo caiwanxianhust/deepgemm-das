@@ -188,13 +188,17 @@ class Wfp4a8DecodeRunner(MegaMoeRunner):
         inputs: Optional[Tuple[Any, ...]] = None,
     ) -> None:
         w1_pair, w2_pair = packed_weights
-        fused = (
-            inputs is not None
-            and tactic is not None
+        want_fused = (
+            tactic is not None
             and isinstance(getattr(tactic, "launch", None), dict)
             and tactic.launch.get("fused_preprocess") == 1
         )
-        if fused:
+        if want_fused:
+            if inputs is None:
+                raise ValueError(
+                    "Wfp4a8DecodeRunner.launch requires inputs=(x_bf16, topk_idx, topk_weights) "
+                    "when tactic.launch['fused_preprocess'] == 1"
+                )
             x_bf16, topk_idx, topk_weights = inputs
             megamoe.fp8_mega_moe(
                 y, w1_pair, w2_pair, sym_buf,

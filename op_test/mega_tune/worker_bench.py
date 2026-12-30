@@ -42,8 +42,20 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from deepgemm.mega.tune.policy import WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
+
 CPP_HEURISTIC_ID = "__cpp_heuristic__"
 NO_PRUNE_HELP = "Disable performance heuristics, retaining mandatory CTA residency checks."
+
+
+def _sample_cv(samples: List[float]) -> float:
+    """Return coefficient of variation (stdev / mean) for repeat latency samples."""
+    if len(samples) < 2:
+        return 0.0
+    mean_v = statistics.mean(samples)
+    if mean_v <= 0.0:
+        return 0.0
+    return statistics.stdev(samples) / mean_v
 
 
 def _eval_distributed_accuracy(
@@ -155,7 +167,9 @@ BASE_CSV_FIELDS = [
     "max_occ_per_cu",
 ]
 PREFILL_FIELDS = ("capacity", "input_bucket", "return_format", "l1_ngroup")
-CSV_FIELDS = [*BASE_CSV_FIELDS, *PREFILL_FIELDS]
+DIAG_FIELDS = ("bal_cv", "skew_cv", "includes_preprocess")
+LEGACY_PREFILL_CSV_FIELDS = [*BASE_CSV_FIELDS, *PREFILL_FIELDS]
+CSV_FIELDS = [*BASE_CSV_FIELDS, *PREFILL_FIELDS, *DIAG_FIELDS]
 
 
 def _make_routing_inputs(
@@ -283,13 +297,18 @@ def _validate_or_write_run_meta(
         # column layout mid-file would silently lose the Prefill context.
         with csv_path.open("r", encoding="utf-8", newline="") as f:
             existing_header = next(csv.reader(f), None)
+        valid_headers = (CSV_FIELDS, LEGACY_PREFILL_CSV_FIELDS, BASE_CSV_FIELDS)
         if case_name is None and "buffer_layout" in run_meta:
-            fields = CSV_FIELDS if run_meta["buffer_layout"] == WFP4A8_PREFILL else BASE_CSV_FIELDS
-            if existing_header != fields:
+            allowed = (
+                (CSV_FIELDS, LEGACY_PREFILL_CSV_FIELDS)
+                if run_meta["buffer_layout"] == WFP4A8_PREFILL
+                else (BASE_CSV_FIELDS,)
+            )
+            if existing_header not in allowed:
                 raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
         elif existing_header == BASE_CSV_FIELDS and run_meta.get("buffer_layout") == WFP4A8_PREFILL:
             raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
-        elif existing_header not in (CSV_FIELDS, BASE_CSV_FIELDS):
+        elif existing_header not in valid_headers:
             raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
         if not meta_path.is_file():
             if not force_resume:
@@ -394,8 +413,8 @@ def _append_csv_row(csv_path: Path, row: Dict[str, Any]) -> None:
     if not write_header:
         with csv_path.open("r", encoding="utf-8", newline="") as rf:
             existing_header = next(csv.reader(rf), None)
-        if existing_header == BASE_CSV_FIELDS:
-            fields = BASE_CSV_FIELDS
+        if existing_header in (BASE_CSV_FIELDS, LEGACY_PREFILL_CSV_FIELDS, CSV_FIELDS):
+            fields = existing_header
     with csv_path.open("a", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         if write_header:
@@ -890,7 +909,11 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                 "stage": "stage1_l1_quick",
                                 "start_ts": time.time(),
                             })
-                        use_e2e_pre = (args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased" and T <= 64)
+                        use_e2e_pre = (
+                            args.quant_mode == "wfp4a8"
+                            and args.buffer_layout == "decode_phased"
+                            and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
+                        )
                         quick_ms[kid] = _time_candidate_hip_graph(
                             runner, y, packed_weights, sym_buf, tactic,
                             warmup=2, iters=6, clamp=clamp,
@@ -939,7 +962,11 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                         "stage": f"stage1_{dist_name}_rep{rep}",
                                         "start_ts": time.time(),
                                     })
-                                use_e2e_pre = (args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased" and T <= 64)
+                                use_e2e_pre = (
+                                    args.quant_mode == "wfp4a8"
+                                    and args.buffer_layout == "decode_phased"
+                                    and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
+                                )
                                 ms = _time_candidate_hip_graph(
                                     runner, y, packed_weights, sym_buf, tactic,
                                     warmup=args.warmup, iters=args.iters, clamp=clamp,
@@ -949,11 +976,18 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                 )
                                 sample_map[kid].append(ms)
 
+                    s1_e2e_pre = (
+                        args.quant_mode == "wfp4a8"
+                        and args.buffer_layout == "decode_phased"
+                        and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
+                    )
                     for cand in survivors:
                         kid = cand.kernel_id
                         min_cos, worst_rel_l2, worst_abs = cand.min_cos, cand.rel_l2, cand.max_abs
                         med_bal = statistics.median(bal_samples[kid])
                         med_skw = statistics.median(skw_samples[kid])
+                        bal_cv = _sample_cv(bal_samples[kid])
+                        skw_cv = _sample_cv(skw_samples[kid])
                         score = 0.6 * med_bal + 0.4 * med_skw
                         completed.add((args.case_name, T, kid, "{}"))
                         if prefill and not _imbalance_ok(kid, "{}", cand.tactic):
@@ -982,6 +1016,9 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                 "med_balanced_ms": round(med_bal, 6),
                                 "med_skew_ms": round(med_skw, 6),
                                 "score_ms": round(score, 6),
+                                "bal_cv": round(bal_cv, 6),
+                                "skew_cv": round(skw_cv, 6),
+                                "includes_preprocess": int(s1_e2e_pre),
                                 "num_regs": hw_attrs[kid]["num_regs"],
                                 "spill_bytes": hw_attrs[kid]["spill_bytes"],
                                 "max_occ_per_cu": hw_attrs[kid]["max_occ_per_cu"],
@@ -1018,15 +1055,18 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                             "prepull_experts": defaults["resolved_prepull_experts"],
                             "pull_ctas": defaults["resolved_pull_ctas"],
                         }
+                    elif args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased":
+                        stage1_defaults = {
+                            "grid_size": hw_attrs[kid]["resolved_grid"],
+                            "split_k_threshold": 0,
+                        }
+                        if T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS:
+                            stage1_defaults["fused_preprocess"] = 0
                     else:
                         stage1_defaults = {
                             "num_dispatch_ctas": hw_attrs[kid]["resolved_ndisp"],
                             "grid_size": hw_attrs[kid]["resolved_grid"],
                         }
-                        if args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased":
-                            stage1_defaults["split_k_threshold"] = 0
-                            if T <= 64:
-                                stage1_defaults["fused_preprocess"] = 0
 
                     for axis in axes:
                         best_axis_launch = dict(anchor_launch)
@@ -1125,7 +1165,11 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                             "stage": f"stage2_{axis['axis_name']}_{dist_name}_rep{rep}",
                                             "start_ts": time.time(),
                                         })
-                                    use_e2e_pre = (args.quant_mode == "wfp4a8" and args.buffer_layout == "decode_phased" and T <= 64)
+                                    use_e2e_pre = (
+                                        args.quant_mode == "wfp4a8"
+                                        and args.buffer_layout == "decode_phased"
+                                        and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
+                                    )
                                     buf.append(_time_candidate_hip_graph(
                                         runner, y, packed_weights, sym_buf, tactic,
                                         warmup=args.warmup, iters=args.iters, clamp=clamp,
@@ -1133,8 +1177,15 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                         inputs=(x_in, idx_in, wt_in) if use_e2e_pre else None,
                                         include_preprocess=use_e2e_pre,
                                     ))
+                            s2_e2e_pre = (
+                                args.quant_mode == "wfp4a8"
+                                and args.buffer_layout == "decode_phased"
+                                and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
+                            )
                             med_bal = statistics.median(s2_bal)
                             med_skw = statistics.median(s2_skw)
+                            bal_cv = _sample_cv(s2_bal)
+                            skw_cv = _sample_cv(s2_skw)
                             score = 0.6 * med_bal + 0.4 * med_skw
                             completed.add((args.case_name, T, kid, ljson))
                             if prefill and not _imbalance_ok(kid, ljson, tactic):
@@ -1166,6 +1217,9 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                     "med_balanced_ms": round(med_bal, 6),
                                     "med_skew_ms": round(med_skw, 6),
                                     "score_ms": round(score, 6),
+                                    "bal_cv": round(bal_cv, 6),
+                                    "skew_cv": round(skw_cv, 6),
+                                    "includes_preprocess": int(s2_e2e_pre),
                                     "num_regs": hw_attrs[kid]["num_regs"],
                                     "spill_bytes": hw_attrs[kid]["spill_bytes"],
                                     "max_occ_per_cu": hw_attrs[kid]["max_occ_per_cu"],
