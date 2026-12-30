@@ -788,45 +788,6 @@ class SymmBuffer:
         self.combine_dtype: Optional[str] = None
         if combine_dtype is not None and not (use_w4a8_mls or use_w4a8_gfx936):
             raise ValueError("combine_dtype is only supported for W4A8 MLS or W4A8 gfx936 prefill")
-        wfp4a8_decode_env = os.environ.get("DG_MEGA_WFP4A8_DECODE", "").strip()
-        if wfp4a8_decode_env not in ("", "0", "1"):
-            raise ValueError(f"DG_MEGA_WFP4A8_DECODE must be 0 or 1, got {wfp4a8_decode_env!r}")
-        want_wfp4a8_decode = (
-            mode == "wfp4a8"
-            and (
-                wfp4a8_decode is True
-                or (wfp4a8_decode is None and wfp4a8_decode_env == "1")
-            )
-        )
-        if want_wfp4a8_decode:
-            if os.environ.get("DG_EXPERIMENT_WFP4A8_PACKED8") == "0":
-                raise ValueError(
-                    "WFP4A8 decode requires BF8 Packed8 weights; unset DG_EXPERIMENT_WFP4A8_PACKED8=0 "
-                    "or disable WFP4A8 decode (wfp4a8_decode=False / DG_MEGA_WFP4A8_DECODE=0)."
-                )
-            if (hidden, intermediate_hidden) not in ((5120, 2304), (6144, 2048)):
-                raise ValueError(
-                    "WFP4A8 decode MegaMoE supports (hidden=5120, intermediate_hidden=2304) "
-                    "and (hidden=6144, intermediate_hidden=2048), got "
-                    f"{hidden}/{intermediate_hidden}"
-                )
-            if (contract.weight_layout, contract.buffer_layout, contract.scale_mode) == (
-                WFP4A8_DECODE_WEIGHT_LAYOUT, "decode_phased", WFP4A8_DECODE_SCALE_MODE,
-            ):
-                kernel_metas = _C.list_mega_moe_kernels(
-                    "fp8_e4m3", "fp4_e2m1_packed", contract.weight_layout, contract.buffer_layout,
-                    num_topk, hidden, intermediate_hidden, experts_per_rank, num_ranks, num_cus,
-                )
-                self.dispatcher = MegaMoeDispatcher(
-                    arch=arch, num_cus=num_cus, contract=contract, num_experts=num_experts,
-                    num_ranks=num_ranks, num_topk=num_topk, hidden=hidden,
-                    intermediate_hidden=intermediate_hidden,
-                    num_max_tokens_per_rank=num_max_tokens_per_rank,
-                    pool_tokens=0, ring_pool_tokens=0, kernel_metas=kernel_metas,
-                    build_launch_config=_C.build_mega_moe_launch_config,
-                    rank_idx=group.rank(),
-                )
-                self.wfp4a8_decode = True
 
         if mode in ("w4a8", "wfp4a8") and not self.wfp4a8_decode:
             if mode == "wfp4a8":
@@ -2135,7 +2096,7 @@ def _wfp4a8_mega_moe(
     FP32 scales (unified between Prefill and Decode).
     """
     is_decode = bool(getattr(sym_buffer, "wfp4a8_decode", False))
-    if not is_decode and tactic is not None:
+    if not is_decode and tactic is not None and getattr(sym_buffer, "dispatcher", None) is None:
         raise ValueError("Explicit tactic is only supported for WFP4A8 Decode")
     if not is_decode and not hasattr(_C, "wfp4a8_mega_moe"):
         raise RuntimeError(
