@@ -57,16 +57,32 @@ struct ReduceMin {
     __device__ T operator()(T a, T b) const { return a < b ? a : b; }
 };
 
-// Unified warp reduction for 64-lane wavefront.
-// Uses __shfl_xor butterfly across all 6 power-of-2 strides (1,2,4,8,16,32).
+// gfx938 DS_SWIZZLE exchanges lanes within each half wave using an
+// immediate mask. Only the final distance of 32 needs a VGPR address.
+template <int Distance, typename T>
+__device__ __forceinline__ T wave_xor(T value) {
+    if constexpr (sizeof(T) != 4) {
+        return shfl_xor(value, Distance);
+    } else if constexpr (Distance < 32) {
+        constexpr int mask = 31 | (Distance << 10);
+        return __builtin_bit_cast(T, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, value), mask));
+    } else {
+        static_assert(Distance == 32);
+        uint32_t tid = threadIdx.x;
+        asm volatile("" : "+v"(tid));
+        const uint32_t addr = ((tid & 63u) ^ 32u) * 4u;
+        return __builtin_bit_cast(T, __builtin_amdgcn_ds_bpermute(addr, __builtin_bit_cast(int, value)));
+    }
+}
+
 template <typename T, typename Op>
 __device__ __forceinline__ T warp_reduce(T value, Op op) {
-    value = op(value, shfl_xor(value, 1));
-    value = op(value, shfl_xor(value, 2));
-    value = op(value, shfl_xor(value, 4));
-    value = op(value, shfl_xor(value, 8));
-    value = op(value, shfl_xor(value, 16));
-    value = op(value, shfl_xor(value, 32));
+    value = op(value, wave_xor<1>(value));
+    value = op(value, wave_xor<2>(value));
+    value = op(value, wave_xor<4>(value));
+    value = op(value, wave_xor<8>(value));
+    value = op(value, wave_xor<16>(value));
+    value = op(value, wave_xor<32>(value));
     return value;
 }
 

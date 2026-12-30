@@ -8,14 +8,13 @@
 //
 // Contract differences vs W4A8 (INT4/INT8):
 //   * A is fp8 E4M3 (1 byte/elem), per-token scale for L1, per-K-group scale for L2.
-//   * B is fp4 E2M1 packed in the identical HIPC N32 + TILE256 layout [E, N, K/2].
+//   * B uses the Packed8 bit permutation after HIPC N32 + TILE256 tiling.
 //   * B_scale is raw per-output-channel fp32 (NO /16 division).
-//   * MMA is v_mmac_f32_16x16x32_fp8_fp8 with fp32 accumulators (wfp4a8_acc_t).
+//   * MMA is v_mmac_f32_16x16x32_fp8_bf8 with fp32 accumulators (wfp4a8_acc_t).
 //   * L1 epilogue quantizes SwiGLU outputs to fp8 E4M3 (scale = max(amax, 1e-10) / 448).
 //   * L2 performs continuous-K fp32 boundary rescaling (v_pk_mul_f32) using the
 //     precomputed LDS ratio table, then converts to bf16 via v_cvt_pk_bf16_f32.
-//   * Packed8 L2 writes BF16 directly to the combine rows. The original
-//     layout writes to per-CTA scratch for the CTA's scatter loop.
+//   * L2 writes BF16 directly to the combine rows.
 
 #include <cstdint>
 #include <hip/hip_runtime.h>
@@ -46,7 +45,7 @@ __device__ __forceinline__ uint32_t wfp4a8_park_bf16x4_to_fp8x4(
 // ===========================================================================
 template <int BLOCK_M = 64, int BLOCK_N = 512, int BLOCK_K = 64,
           int WARP_N = 32, int NUM_WARPS = 4, int PIPE_STAGE = 2,
-          int N_WAVES_PIN = 4, bool kBf8Weights = false>
+          int N_WAVES_PIN = 4>
 __forceinline__ __device__ void gemm_wfp4a8_bm64_oneshot_silu_quant(
     const int8_t* __restrict__ matrixA,
     const int8_t* __restrict__ matrixB,
@@ -106,16 +105,15 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_oneshot_silu_quant(
     }
     __builtin_amdgcn_sched_barrier(0);
 
-    constexpr float kRestoreExponent =
-        kBf8Weights ? wfp4a8::kWfp4a8Bf8Restore : 1.0f;
+    constexpr float kRestoreExponent = wfp4a8::kWfp4a8Bf8Restore;
     auto run_gemm = [&]<int M16Tiles>() {
-        wfp4a8::gemm_bm64_wfp4a8<(M16Tiles == 1), kBf8Weights>(
+        wfp4a8::gemm_bm64_wfp4a8<(M16Tiles == 1)>(
             reinterpret_cast<const char*>(matrixA),
             reinterpret_cast<const char*>(matrixB),
             a_lds, valid_m, size_k, size_n, warp_n_id, C_reg);
     };
 #if defined(__gfx938__)
-    if (kBf8Weights && valid_m <= 16) {
+    if (valid_m <= 16) {
         run_gemm.template operator()<1>();
     } else
 #endif
@@ -225,7 +223,7 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_oneshot_silu_quant(
 // ===========================================================================
 template <int BLOCK_M = 64, int BLOCK_N = 512, int BLOCK_K = 64,
           int WARP_N = 32, int NUM_WARPS = 4, int PIPE_STAGE = 2,
-          int N_WAVES_PIN = 4, int N_SUB = 3, bool kBf8Weights = false>
+          int N_WAVES_PIN = 4, int N_SUB = 3>
 __forceinline__ __device__ void gemm_wfp4a8_bm64_silu_quant_g768(
     const int8_t* __restrict__ matrixA,
     const int8_t* __restrict__ matrixB,
@@ -310,7 +308,7 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_silu_quant_g768(
         }
         __builtin_amdgcn_sched_barrier(0);
 
-        wfp4a8::gemm_bm64_wfp4a8<false, kBf8Weights>(
+        wfp4a8::gemm_bm64_wfp4a8<false>(
             reinterpret_cast<const char*>(matrixA),
             g_qweight, a_lds, valid_m, size_k, size_n, warp_n_id, C_reg);
         __builtin_amdgcn_sched_barrier(0);
@@ -331,7 +329,7 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_silu_quant_g768(
         for (int min_tile_m = 0; min_tile_m < MIN_TILES; ++min_tile_m) {
             const int row = min_tile_m * mfma_m + row_id;
             const bool row_ok = row < valid_m;
-            constexpr float kRestore = kBf8Weights ? wfp4a8::kWfp4a8Bf8Restore : 1.0f;
+            constexpr float kRestore = wfp4a8::kWfp4a8Bf8Restore;
             const float a_scale_value = row_ok ? matrixA_scale[row] * kRestore : 0.0f;
             float lane_amax = 0.0f;
             #pragma unroll
@@ -459,13 +457,11 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_silu_quant_g768(
 // ===========================================================================
 // L2 (down) tile: fp4 weight, fp8 activation with per-K-group scales -> bf16.
 // ===========================================================================
-template <int32_t N, int K,
+template <int32_t StaticN, int StaticK,
           int BLOCK_M = 64, int BLOCK_N = 512, int BLOCK_K = 64,
           int WARP_N = 32, int NUM_WARPS = 4, int PIPE_STAGE = 2,
           int N_WAVES_PIN = 4,
-          int GROUP_SIZE = 256,
-          bool UseSlcStore = false, bool kScatterToCombine = false,
-          bool kBf8Weights = false>
+          int GROUP_SIZE = 256>
 __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
     const int8_t* __restrict__ matrixA,
     const int8_t* __restrict__ matrixB,
@@ -474,21 +470,19 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
     int32_t tile_m,
     int32_t tile_n,
     int32_t valid_m,
-    hip_bfloat16* __restrict__ MatrixC,
-    int32_t C_stride,
     char* a_lds,
     float* smem_scale,
-    const uint64_t* combine_rows = nullptr) {
-    static_assert(!kScatterToCombine || !UseSlcStore, "Direct scatter uses nonuniform row pointers");
+    const uint64_t* combine_rows, int n, int k) {
+    const int N = StaticN ? StaticN : n;
+    const int K = StaticK ? StaticK : k;
     static_assert(BLOCK_M == 64 && BLOCK_N == 512, "WFP4A8 L2 requires BM=64 BN=512");
     static_assert(WARP_N == 32 && BLOCK_K == 64 && PIPE_STAGE == 2, "WFP4A8 tile");
     static_assert(NUM_WARPS == 4 && N_WAVES_PIN == 4, "WFP4A8 BM64 is 4 N-waves");
-    static_assert(K % 128 == 0, "K must be a multiple of 128");
+    static_assert(StaticK % 128 == 0, "K must be a multiple of 128");
 
-    constexpr float kRestoreExponent =
-        kBf8Weights ? wfp4a8::kWfp4a8Bf8Restore : 1.0f;
-    constexpr int K_GROUPS = K / GROUP_SIZE;
-    static_assert(K % GROUP_SIZE == 0, "K must be a multiple of GROUP_SIZE");
+    constexpr float kRestoreExponent = wfp4a8::kWfp4a8Bf8Restore;
+    const int K_GROUPS = K / GROUP_SIZE;
+    static_assert(StaticK % GROUP_SIZE == 0, "K must be a multiple of GROUP_SIZE");
     static_assert(GROUP_SIZE % 128 == 0, "GROUP_SIZE must be a multiple of 128");
 
     using Geom = W4A8WaveGeom<BLOCK_M, BLOCK_N, WARP_N, NUM_WARPS, N_WAVES_PIN>;
@@ -506,11 +500,9 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
     matrixB = w4a8_uniform_ptr(matrixB);
     matrixA_scale = w4a8_uniform_ptr(matrixA_scale);
     matrixB_scale = w4a8_uniform_ptr(matrixB_scale);
-    MatrixC = w4a8_uniform_ptr(MatrixC);
     valid_m = static_cast<int32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(valid_m)));
     tile_m = static_cast<int32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tile_m)));
     tile_n = static_cast<int32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(tile_n)));
-    C_stride = static_cast<int32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(C_stride)));
 
     const uint32_t math_tid = threadIdx.x;
     const int warp_id = __builtin_amdgcn_readfirstlane(static_cast<int>(math_tid / kWarpSize));
@@ -520,14 +512,13 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
     int col_id = lane_id / 16;
 
     const int block_m_base = tile_m * BLOCK_M;
-    constexpr int stride_asm = K_GROUPS;
+    const int stride_asm = K_GROUPS;
 
     const char* g_input = reinterpret_cast<const char*>(matrixA);
     const char* g_qweight = reinterpret_cast<const char*>(matrixB)
         + static_cast<int64_t>(tile_n) * 32 * BLOCK_N;
     const float* g_weight_scale = matrixB_scale
         + static_cast<int64_t>(tile_n) * BLOCK_N;
-    hip_bfloat16* g_output = MatrixC + static_cast<int64_t>(tile_n) * BLOCK_N;
 
     // Slot 0 keeps s_last for the epilogue; slot g (1..K_GROUPS-1) caches the
     // boundary ratio s_{g-1}/s_g so the K-loop never stalls on global scale loads.
@@ -536,8 +527,8 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
             // Consume the nine scales as one batch before writing the LDS table.
             // Doing each ratio directly from global memory serializes the VMEM
             // reads with the preceding ratio's math and LDS write.
-            if constexpr (kBf8Weights && K_GROUPS == 9) {
-                float scales[K_GROUPS];
+            if constexpr (StaticK / GROUP_SIZE == 9) {
+                float scales[9];
                 #pragma unroll
                 for (int g = 0; g < K_GROUPS; ++g)
                     scales[g] = matrixA_scale[row * stride_asm + g];
@@ -583,7 +574,7 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
     // fires on CUR == 0 (even stages), keeping CUR == 1 completely branch-free.
     constexpr int kStagesPerGroup = GROUP_SIZE / 64;
     auto boundary = [&](int stage) {
-        if constexpr (K_GROUPS > 1) {
+        if (K_GROUPS > 1) {
             if (stage > 0 && (stage % kStagesPerGroup) == 0) {
                 const int g = stage / kStagesPerGroup;
                 #pragma unroll
@@ -611,11 +602,11 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
         }
     };
     auto run_gemm = [&]<int M16Tiles>() {
-        wfp4a8::gemm_bm64_wfp4a8<(M16Tiles == 1), kBf8Weights>(
+        wfp4a8::gemm_bm64_wfp4a8<(M16Tiles == 1)>(
             g_input, g_qweight, a_lds, valid_m, K, N, warp_n_id, C_reg, boundary);
     };
 #if defined(__gfx938__)
-    if (kBf8Weights && valid_m <= 16) {
+    if (valid_m <= 16) {
         run_gemm.template operator()<1>();
     } else
 #endif
@@ -637,7 +628,6 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 
     const int slice_row0 = block_m_base;
-    const bool full_direct_block = slice_row0 + WARP_M <= valid_m;
     auto pack_output = [&](int n_loop, int min_tile_m, float a_scale_value) {
         const float2 a_scale2 = make_float2(a_scale_value, a_scale_value);
         wfp4a8::vec<uint32_t, 4> packed_store_value;
@@ -660,56 +650,18 @@ __forceinline__ __device__ void gemm_wfp4a8_bm64_groupwise_tile(
         return HIP_BLOCK_N * n_loop + warp_n_id * WARP_N + col_id * 8;
     };
 
-    if constexpr (kScatterToCombine) {
-        // The descriptor already includes the destination N-block offset.
-        // Reuse each row address across four N fragments of the wave.
-        #pragma unroll
-        for (int min_tile_m = 0; min_tile_m < (WARP_M / mfma_m); ++min_tile_m) {
-            const int row = slice_row0 + min_tile_m * mfma_m + row_id;
-            if (row < valid_m) {
-                auto* dst = reinterpret_cast<hip_bfloat16*>(combine_rows[row - slice_row0]);
-                const float a_scale_value = smem_scale[row];
-                #pragma unroll
-                for (int n_loop = 0; n_loop < N_LOOP_NUM; ++n_loop) {
-                    *reinterpret_cast<wfp4a8::vec<uint32_t, 4>*>(dst + vector_column(n_loop)) =
-                        pack_output(n_loop, min_tile_m, a_scale_value);
-                }
-            }
-        }
-        return;
-    }
-
-    auto store_direct_row = [&](int n_loop, int min_tile_m, int row) {
-        const auto packed_store_value = pack_output(n_loop, min_tile_m, smem_scale[row]);
-        const int n_index = vector_column(n_loop);
-        if constexpr (UseSlcStore) {
-            const uint32_t byte_off = static_cast<uint32_t>(
-                (row * C_stride + n_index) * static_cast<int>(sizeof(hip_bfloat16)));
-            wfp4a8::wfp4a8_store_dwordx4_slc(g_output, byte_off, packed_store_value);
-        } else {
-            *reinterpret_cast<wfp4a8::vec<uint32_t, 4>*>(
-                g_output + static_cast<int64_t>(row) * C_stride + n_index) = packed_store_value;
-        }
-    };
-
-    if (full_direct_block) {
-        #pragma unroll
-        for (int n_loop = 0; n_loop < N_LOOP_NUM; ++n_loop) {
+    // The descriptor already includes the destination N-block offset.
+    // Reuse each row address across four N fragments of the wave.
+    #pragma unroll
+    for (int min_tile_m = 0; min_tile_m < (WARP_M / mfma_m); ++min_tile_m) {
+        const int row = slice_row0 + min_tile_m * mfma_m + row_id;
+        if (row < valid_m) {
+            auto* dst = reinterpret_cast<hip_bfloat16*>(combine_rows[row - slice_row0]);
+            const float a_scale_value = smem_scale[row];
             #pragma unroll
-            for (int min_tile_m = 0; min_tile_m < (WARP_M / mfma_m); ++min_tile_m) {
-                const int row = slice_row0 + min_tile_m * mfma_m + row_id;
-                store_direct_row(n_loop, min_tile_m, row);
-            }
-        }
-    } else {
-        #pragma unroll
-        for (int n_loop = 0; n_loop < N_LOOP_NUM; ++n_loop) {
-            #pragma unroll
-            for (int min_tile_m = 0; min_tile_m < (WARP_M / mfma_m); ++min_tile_m) {
-                const int row = slice_row0 + min_tile_m * mfma_m + row_id;
-                if (row < valid_m) {
-                    store_direct_row(n_loop, min_tile_m, row);
-                }
+            for (int n_loop = 0; n_loop < N_LOOP_NUM; ++n_loop) {
+                *reinterpret_cast<wfp4a8::vec<uint32_t, 4>*>(dst + vector_column(n_loop)) =
+                    pack_output(n_loop, min_tile_m, a_scale_value);
             }
         }
     }

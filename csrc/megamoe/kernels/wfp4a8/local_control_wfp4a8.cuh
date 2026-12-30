@@ -6,12 +6,23 @@
 #include "params_wfp4a8.h"
 
 namespace deep_gemm::mega::wfp4a8 {
+// Pull publishes physical M64 rows via l1_arrival. L1 sets one l2_mask
+// bit per group. Generic FP8 also counts completed L2 panels in its upper
+// half: the last producer quantizes the full row. Other paths use all bits.
+inline constexpr uint32_t kL2PanelShift = 32;
+inline constexpr uint64_t kL2PanelIncrement = uint64_t{1} << kL2PanelShift;
+inline constexpr uint64_t kL1ReadyBits = kL2PanelIncrement - 1;
+
 // Per-launch, GPU-local state. No phase counts CTA arrivals: a single
 // resident CTA may finish all work. Only retirement counts exits.
 struct Wfp4a8Progress {
     uint32_t entry_id;
+    // The first admitted CTA observes all shards, crosses the rank barrier
+    // and publishes pull_ready once peer counts are safe to consume.
     uint32_t dispatch_next, dispatch_done;
     uint32_t pull_ready, pull_next[2];
+    // After all L2 writes the second rank barrier releases Combine.
+    // Only the last exit retires the epoch and allows slot reuse.
     uint32_t l2_done;
     uint32_t combine_ready, combine_next;
     uint32_t exited;

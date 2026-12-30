@@ -32,7 +32,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from runners import MegaMoeRunner, WFP4A8_PREFILL, create_runner
+from runners import MegaMoeRunner, WFP4A8_PREFILL, WFP4A8_PREFILL_FORMATS, create_runner
 
 if TYPE_CHECKING:
     import torch
@@ -570,16 +570,20 @@ def _aligned_capacity(tokens: List[int], requested: Optional[int]) -> int:
 
 
 def _prefill_context(sym_buf: Any, capacity: int) -> Dict[str, Any]:
+    # input_bucket labels the buffer in CSV/JSON. Both K8 variants can
+    # compete for the same buffer, regardless of the default implementation.
     bucket = sym_buf._wfp4a8_bucket
+    layout = sym_buf._wfp4a8_layout
     dispatcher = sym_buf.dispatcher
     if sym_buf.num_max_tokens_per_rank != capacity or not bucket or dispatcher is None:
-        raise RuntimeError(f"No FP8 prefill contract for capacity={capacity}, input_bucket={bucket}")
+        raise RuntimeError(f"No tunable WFP4A8 Prefill specialization for capacity={capacity}, layout={layout}")
     if dispatcher.contract.buffer_layout != WFP4A8_PREFILL or not dispatcher.valid_metas:
         raise RuntimeError(f"No prefill kernels for capacity={capacity}, input_bucket={bucket}")
+    fmt = dispatcher.return_format
     for kid, meta in dispatcher.valid_metas.items():
-        if meta["input_bucket"] != bucket or not meta["fp8_return"]:
-            raise RuntimeError(f"Incompatible prefill kernel {kid} for input_bucket={bucket}")
-    return dict(capacity=capacity, input_bucket=bucket, return_format="fp8", l1_ngroup=1)
+        if meta["input_layout"] != layout or meta["return_format"] != fmt:
+            raise RuntimeError(f"Incompatible prefill kernel {kid} for layout={layout}, return_format={fmt}")
+    return dict(capacity=capacity, input_bucket=bucket, return_format=fmt, l1_ngroup=1)
 
 
 def _normalize_launch(cfg: Dict[str, int], defaults: Dict[str, int]) -> Dict[str, int]:
@@ -639,12 +643,15 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
         )
 
         # L3: Resident SymmBuffer + packed weights reused across all token buckets.
+        prefill_args = {"combine_dtype": args.combine_dtype or "fp8"} if prefill else {}
         sym_buf = runner.build_symm_buffer(
-            megamoe, dist.group.WORLD, E, cap, topk, H, IH, args.transport
+            megamoe, dist.group.WORLD, E, cap, topk, H, IH, args.transport, **prefill_args
         )
         dispatcher = sym_buf.dispatcher
         if prefill:
             cmeta.update(_prefill_context(sym_buf, cap))
+            if cmeta["return_format"] != prefill_args["combine_dtype"]:
+                raise RuntimeError("Prefill dispatcher did not select the requested return format")
         if dispatcher is None:
             raise RuntimeError(f"SymmBuffer.dispatcher not initialized for {args.quant_mode}")
 
@@ -687,7 +694,13 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
         }
         run_meta["check_rank_imbalance"] = bool(args.check_rank_imbalance)
         case_meta = dict(resume_ctx, compiled_spec_hashes=compiled_spec_hashes)
-        if not prefill:
+        if prefill:
+            # Store non-CSV fields in the sidecar only. Every resume_ctx
+            # entry must still match a column in the shared result file.
+            case_meta.update(input_layout=sym_buf._wfp4a8_layout,
+                             kernel_ids=sorted(dispatcher.valid_metas),
+                             check_rank_imbalance=bool(args.check_rank_imbalance))
+        else:
             run_meta["compiled_spec_hashes"] = compiled_spec_hashes
         _validate_or_write_run_meta(
             csv_path=csv_path,
@@ -808,13 +821,15 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
 
             def _imbalance_ok(kid: str, ljson: str, tactic: MoeTactic) -> bool:
                 nonlocal imbalance_inputs
-                if not args.check_rank_imbalance or world_size <= 1 or kid == CPP_HEURISTIC_ID:
+                if not args.check_rank_imbalance or world_size <= 1:
                     return True
                 if imbalance_inputs is None:
                     imbalance_inputs = _make_routing_inputs(
                         T, H, E, topk, rank, "skew_rank_imbalance", 30000, world_size=world_size
                     )
                 point = dict(resume_ctx, case_name=args.case_name, tokens=T, kernel_id=kid, launch_json=ljson)
+                # Unwritten rows must not inherit finite data from the timed launch.
+                y.fill_(float("nan"))
                 passed = _check_rank_imbalance(
                     runner, megamoe, y, packed_weights, sym_buf, clamp, tactic, imbalance_inputs,
                     hb_path if rank == 0 else None, point,
@@ -1348,6 +1363,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--case-name", required=True)
     p.add_argument("--quant-mode", required=True)
     p.add_argument("--buffer-layout", default="decode_phased")
+    p.add_argument("--combine-dtype", choices=WFP4A8_PREFILL_FORMATS, help="WFP4A8 Prefill return format")
     p.add_argument("--capacity", type=int, help="SymmBuffer capacity (defaults to largest T, rounded up to 64)")
     p.add_argument("--num-experts", type=int, required=True)
     p.add_argument("--num-ranks", type=int, required=True)
@@ -1372,7 +1388,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-cos-sim", type=float, default=0.0, help="0 => use runner default")
     p.add_argument("--max-rel-l2", type=float, default=0.0, help="0 => use runner default")
     p.add_argument("--port", type=int, default=29561)
-    return p.parse_args()
+    args = p.parse_args()
+    if args.combine_dtype and (args.quant_mode != "wfp4a8" or args.buffer_layout != WFP4A8_PREFILL):
+        p.error("--combine-dtype requires WFP4A8 Prefill")
+    return args
 
 
 def main() -> None:

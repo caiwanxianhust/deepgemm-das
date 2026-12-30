@@ -44,23 +44,31 @@ TRAIT_PACK_SCATTER = 1 << 0
 TRAIT_FUSE_COMPLETION = 1 << 1
 TRAIT_PACK_FUSED = TRAIT_PACK_SCATTER | TRAIT_FUSE_COMPLETION
 
-# Match Wfp4a8PrefillTileSpec in core/mega_moe_contract.h.
-TRAIT_FP8_RETURN = 1 << 2
+# Mirror wfp4a8::prefill_traits in core/mega_moe_contract.h.
+WFP4A8_PREFILL_VARIANTS = {"generic": 0, "m80": 1, "matrix": 2, "overlap": 3}
+WFP4A8_COMBINE_SHIFT = 6
+WFP4A8_COMBINE_TYPES = {"int8": 0, "fp8": 1, "bf16": 2}
+
 WFP4A8_PREFILL_TRAITS = {
-    "b512_fp8":  TRAIT_FP8_RETURN | (1 << 3),
-    "b1024_fp8": TRAIT_FP8_RETURN | (1 << 4),
-    "b8192_fp8": TRAIT_FP8_RETURN | (1 << 5),
+    f"{name}_{dtype}": (variant << 3) | (combine << WFP4A8_COMBINE_SHIFT)
+    for name, variant in WFP4A8_PREFILL_VARIANTS.items()
+    for dtype, combine in WFP4A8_COMBINE_TYPES.items()
 }
+
+WFP4A8_PREFILL_DEFAULT_ID = "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256"
 
 # Built-in C++ default fallback kernel_ids that must never be pruned away in release_pruned.
 BUILTIN_SAFE_FALLBACK_IDS = (
     "wfp4a8_decode.m16k128_n512x256_w8_s2_c2",
     "wfp4a8_decode.m32k128_n512x256_w8_s2_c2",
     "wfp4a8_decode.m48k128_n512x256_w8_s2_c2",
-    # WFP4A8 Prefill selects a default kernel for each input bucket.
-    "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b512_fp8",
-    "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b1024_fp8",
-    "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_b8192_fp8",
+    # Four-wave generic kernels support all three return formats.
+    *(f"wfp4a8_prefill.m64k64_n512x512_w4_s2_c3_g{256 * ngroup}_generic_{dtype}"
+      for ngroup in (1, 2, 3, 4) for dtype in WFP4A8_COMBINE_TYPES),
+
+    # Exact topology specializations use the eight-wave variants.
+    *(f"{WFP4A8_PREFILL_DEFAULT_ID}_{suffix}" for suffix in WFP4A8_PREFILL_TRAITS
+      if not suffix.startswith("generic_")),
 )
 
 _KERNEL_ID_RE = re.compile(
@@ -73,7 +81,7 @@ _KERNEL_ID_RE = re.compile(
     r"(?:_pin(?P<pin>\d+))?"
     r"(?:_g(?P<qg>\d+))?"
     r"(?:_(?P<tail>tail12|mix4))?"
-    r"(?:_(?P<trait>pf|ps|fc|t0x[0-9a-fA-F]+|b\d+_fp8))?$"
+    rf"(?:_(?P<trait>pf|ps|fc|t0x[0-9a-fA-F]+|{'|'.join(WFP4A8_PREFILL_TRAITS)}))?$"
 )
 
 
@@ -105,7 +113,8 @@ def parse_kernel_id(kernel_id: str) -> Dict[str, int]:
     tail_str = m.group("tail") or "standard"
     trait_str = m.group("trait")
     if sched_str == "wfp4a8_prefill":
-        if trait_str not in WFP4A8_PREFILL_TRAITS:
+        if trait_str not in WFP4A8_PREFILL_TRAITS or (
+                tw != 4 and trait_str in ("generic_fp8", "generic_int8")):
             raise ValueError(f"Invalid WFP4A8 Prefill suffix in {kernel_id!r}")
         traits = WFP4A8_PREFILL_TRAITS[trait_str]
     elif trait_str is None:

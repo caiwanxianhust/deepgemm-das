@@ -210,6 +210,7 @@ class Wfp4a8DecodeRunner(MegaMoeRunner):
 
 
 WFP4A8_PREFILL = "wfp4a8_prefill"
+WFP4A8_PREFILL_FORMATS = ("fp8", "int8", "bf16")
 
 
 class Wfp4a8PrefillRunner(Wfp4a8DecodeRunner):
@@ -228,6 +229,7 @@ class Wfp4a8PrefillRunner(Wfp4a8DecodeRunner):
         hidden: int,
         ih: int,
         transport: str,
+        combine_dtype: str = "fp8",
     ) -> Any:
         return megamoe.get_symm_buffer_for_mega_moe(
             group=group,
@@ -238,6 +240,7 @@ class Wfp4a8PrefillRunner(Wfp4a8DecodeRunner):
             intermediate_hidden=ih,
             mode="wfp4a8",
             wfp4a8_decode=False,
+            combine_dtype=combine_dtype,
             peer_memory_mode=transport,
         )
 

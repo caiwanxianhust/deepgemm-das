@@ -89,8 +89,8 @@ void mega_moe_preprocess_fp8_kernel(
     const int64_t x_row_offset = static_cast<int64_t>(row) * (kFixedHidden ? 5120 : hidden);
     const int64_t topk_row_offset = static_cast<int64_t>(row) * topk;
 
-    if (tid < topk) {
-        const int64_t route_offset = topk_row_offset + tid;
+    for (int64_t k = tid; k < topk; k += Threads) {
+        const int64_t route_offset = topk_row_offset + k;
         stage_topk_route<TopkIdxI64, TopkWeightsBf16>(
             topk_idx, topk_weights, out_topk_idx, out_topk_weights, route_offset);
     }
@@ -221,13 +221,25 @@ void mega_moe_preprocess_fp8_wave(
     }
 
     uint4 data[Steps];
+    auto load = [&](int step) {
+        const int column = (step * 64 + lane) * 8;
+        return *reinterpret_cast<const uint4*>(input + row_base + column);
+    };
+    if constexpr (matrix_order) {
+        // Keep the ten independent BF16 reads in flight together.
+        #pragma unroll
+        for (int step = 0; step < Steps; ++step)
+            data[step] = load(step);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
     uint32_t maximum = 0;
     constexpr uint32_t Mask = 0x7fff7fffu;
     #pragma unroll
     for (int step = 0; step < Steps; ++step) {
-        const int column = (step * 64 + lane) * 8;
-        const auto x = *reinterpret_cast<const uint4*>(input + row_base + column);
-        data[step] = x;
+        if constexpr (!matrix_order)
+            data[step] = load(step);
+        const auto x = data[step];
         const auto lo = packed_max_bf16_bits(x.x & Mask, x.y & Mask);
         const auto hi = packed_max_bf16_bits(x.z & Mask, x.w & Mask);
         maximum = packed_max_bf16_bits(maximum, packed_max_bf16_bits(lo, hi));

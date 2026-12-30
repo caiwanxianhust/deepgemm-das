@@ -42,6 +42,8 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
             num_topk=topk, hidden=hidden, intermediate_hidden=ih, num_max_tokens_per_rank=cap_preview,
         )
         prefill = auto_pol.buffer_layout == WFP4A8_PREFILL_BUFFER_LAYOUT
+    if args.combine_dtype and not prefill:
+        raise ValueError("--combine-dtype requires WFP4A8 Prefill")
     if prefill and (args.ep <= 0 or args.experts <= 0 or args.experts % args.ep):
         raise ValueError("Prefill inspect requires positive --experts divisible by positive --ep")
     epr = args.experts // args.ep if (args.experts % args.ep == 0) else 0
@@ -75,12 +77,23 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
     bl = args.buffer_layout or def_bl
 
     contract = InitContract(args.mode, wl, bl, args.transport, scale_mode)
-    input_bucket = 0
+    input_layout, input_bucket = "", 0
+    return_format = args.combine_dtype or "fp8"
     if prefill:
+        from .. import _wfp4a8_prefill
+
         # The native layout resolver uses the current device and compile flags.
         if (arch, num_cus) != detect_device_arch_and_cus():
             raise ValueError("Prefill inspect requires --arch and --num-cus to match the current device")
-        input_bucket = _C.wfp4a8_prefill_bucket(args.ep, args.experts, cap, topk, hidden, ih)
+        shape = (args.ep, args.experts, cap, topk, hidden, ih)
+        config = _wfp4a8_prefill.resolve_config(_C, shape, args.combine_dtype)
+        input_layout, input_bucket = config.layout, config.bucket
+        if not config.tunable:
+            reason = "manual launch overrides" if config.specialized else "generic kernel"
+            fmt = args.combine_dtype or ("fp8" if config.specialized else "bf16")
+            print(f"WFP4A8 Prefill capacity={cap} input_layout={input_layout} return_format={fmt}: "
+                  f"no offline tactics ({reason}, C++ default)")
+            return
     kernel_metas = _C.list_mega_moe_kernels(
         act_dt, wt_dt, wl, bl, topk, hidden, ih, epr, args.ep, num_cus
     )
@@ -97,7 +110,7 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
         pool_tokens=0,
         ring_pool_tokens=0,
         kernel_metas=kernel_metas,
-        input_bucket=input_bucket,
+        input_bucket=input_bucket, input_layout=input_layout, return_format=return_format,
         build_launch_config=_C.build_mega_moe_launch_config,
     )
 
@@ -112,8 +125,8 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
     )
 
     if prefill:
-        print(f"  prefill  : capacity={cap} input_bucket={input_bucket} return_format={'fp8' if input_bucket else 'bf16'} "
-              "(preprocessed Packed8, fast_math)")
+        print(f"  prefill  : capacity={cap} input_bucket={input_bucket} input_layout={input_layout} "
+              f"return_format={return_format} (preprocessed Packed8, fast_math)")
     if kernel_metas:
         print(f"{'Handle':>6}  {'Kernel ID':<46}  {'SpecHash':<18}  {'Regs':>4}  {'Spill':>5}  {'Occ/CU':>6}  {'Grid':>4}")
         print("-" * 102)
@@ -154,11 +167,14 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
             epe = dispatcher.compute_expected(tok)
             t = dispatcher.select(tok)
             launch = t.launch
+            kernel_id = t.kernel_id
             if prefill and kernel_metas and not args.no_hw_query:
-                # Each bucket currently has a single default registered instance.
+                # Native defaults can switch between compatible K8 kernels
+                # as T changes while the same buffer remains allocated.
                 handle = t.kernel_handle
-                if handle < 0 and len(kernel_metas) == 1:
-                    handle = next(iter(kernel_metas.values()))["handle"]
+                if handle < 0:
+                    handle = _C.wfp4a8_prefill_default_handle(*shape, tok, return_format)
+                    kernel_id = next((kid for kid, m in kernel_metas.items() if m["handle"] == handle), "")
                 if handle >= 0:
                     attrs = _C.query_mega_moe_kernel_hw_attrs(
                         handle, num_cus, tok, epr, t.launch_config or _C.MegaMoeLaunchConfig(), capacity=cap,
@@ -169,7 +185,7 @@ def _cmd_inspect(args: argparse.Namespace) -> None:
                         "P": attrs["resolved_pull_ctas"],
                     }
             print(
-                f"{tok:>6}  {epe:>9.3f}  {(t.kernel_id or '<cpp_fallback>'):<46}  "
+                f"{tok:>6}  {epe:>9.3f}  {(kernel_id or '<cpp_fallback>'):<46}  "
                 f"{str(launch):<20}  {t.source}"
             )
 
@@ -190,6 +206,7 @@ def main() -> None:
     insp.add_argument("--num-cus", type=int, default=0)
     insp.add_argument("--capacity", type=int, help="Buffer capacity per rank, rounded up to 64")
     insp.add_argument("--tokens", default="1,2,4,8,16,32,64,128,256")
+    insp.add_argument("--combine-dtype", choices=("fp8", "int8", "bf16"), help="WFP4A8 Prefill peer writeback")
     insp.add_argument("--no-hw-query", action="store_true")
     insp.set_defaults(func=_cmd_inspect)
 

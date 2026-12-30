@@ -121,11 +121,17 @@ class MegaMoeDispatcher:
         config_root: Optional[Path] = None,
         rank_idx: int = 0,
         input_bucket: int = 0,
+        input_layout: str = "",
+        return_format: str = "fp8",
     ):
         self.arch = arch
         self.num_cus = int(num_cus)
         self.contract = contract
+        # input_bucket is the schema-v2 initialization label. Several
+        # compiled Prefill kernels may consume the same input layout.
         self.input_bucket = int(input_bucket)
+        self.input_layout = input_layout
+        self.return_format = return_format
         self._is_prefill = contract.buffer_layout == "wfp4a8_prefill"
         self.num_experts = int(num_experts)
         self.num_ranks = int(num_ranks)
@@ -146,8 +152,8 @@ class MegaMoeDispatcher:
         self.valid_metas: Dict[str, Any] = {}
         for kid, meta in kernel_metas.items():
             if self._is_prefill and (
-                not self.input_bucket or meta.get("input_bucket") != self.input_bucket
-                or not meta.get("fp8_return", False)
+                not self.input_layout or meta.get("input_layout") != self.input_layout
+                or meta.get("return_format") != self.return_format
             ):
                 continue
             bm = int(meta["bm"])
@@ -381,7 +387,8 @@ class MegaMoeDispatcher:
         base_bl = self._config_root / arch / c.quant_mode / c.transport / c.weight_layout / c.buffer_layout
         if self._is_prefill:
             stem = f"E{e}_EP{ep}_TK{topk}_H{h}_IH{ih}_CAP{self.num_max_tokens_per_rank}_CU{num_cus}"
-            return [("exact", base_bl / f"{stem}.json")]
+            suffix = "" if self.return_format == "fp8" else f"_{self.return_format}"
+            return [("exact", base_bl / f"{stem}{suffix}.json")]
         base_legacy = self._config_root / arch / c.quant_mode / c.transport / c.weight_layout
         stems = [
             ("exact",   f"E{e}_EP{ep}_TK{topk}_H{h}_IH{ih}"),
@@ -444,8 +451,10 @@ class MegaMoeDispatcher:
             "num_ranks": self.num_ranks, "num_topk": self.num_topk,
             "hidden": self.hidden, "intermediate_hidden": self.intermediate_hidden,
             "capacity": self.num_max_tokens_per_rank, "input_bucket": self.input_bucket,
-            "return_format": "fp8", "l1_ngroup": 1, "bucket_key": "tokens_per_rank",
+            "return_format": self.return_format, "l1_ngroup": 1, "bucket_key": "tokens_per_rank",
         }
+        if "input_layout" in meta:
+            expected["input_layout"] = self.input_layout
         return all(k in meta and type(meta[k]) is type(v) and meta[k] == v for k, v in expected.items())
 
     def _load_candidate_tables(self, arch: str, num_cus: int, c: InitContract,

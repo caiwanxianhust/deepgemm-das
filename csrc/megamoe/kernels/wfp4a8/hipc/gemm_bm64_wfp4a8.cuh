@@ -10,7 +10,7 @@
 //      thrashing on contiguous 1024B N32 blocks.
 //   2. BK=64 LDS swizzle uses c ^ ((row >> 1) & 3) for 0 LDS bank conflicts on
 //      ds_read_b128.
-//   3. Zero-LDS 14-VALU/pair v_perm_b32 + v_lshl/lshrrev_b64 + v_bfi_b32 decode.
+//   3. Packed8 weights are unpacked in registers with a mask and bit reversal.
 //   4. 16-bit ds_read_b128 immediate offsets fold double-buffer slot (CUR * 4096)
 //      with zero extra VGPRs, split with lgkmcnt(2) / lgkmcnt(0).
 //   5. Golden VMEM issue order: load_a(s+1) + load_b(s+1) issued before mma(0),
@@ -53,7 +53,7 @@ __device__ __forceinline__ vec4_uint wfp4a8_b_resource(const char* p) {
     return r;
 }
 
-template <bool DirectA = false, bool kBf8Weights = false,
+template <bool DirectA = false,
           typename StageBoundary = NoStageBoundary>
 __device__ __forceinline__ void gemm_bm64_wfp4a8(
     const char* __restrict__ matrix_a,
@@ -100,11 +100,9 @@ __device__ __forceinline__ void gemm_bm64_wfp4a8(
     // Global B lane offset inside a 1024B N32 tile.
     const uint32_t b_vaddr = static_cast<uint32_t>((cg << 8) + (row << 4));
 
-    const Wfp4a8PermConsts perm_c = kBf8Weights ? Wfp4a8PermConsts{} : wfp4a8_make_perm_consts();
     uint32_t bf8_mask = kWfp4a8Bf8Mask;
 #if defined(__gfx938__)
-    if constexpr (kBf8Weights)
-        asm("s_mov_b32 %0, 0x8e8e8e8e" : "=s"(bf8_mask));
+    asm("s_mov_b32 %0, 0x8e8e8e8e" : "=s"(bf8_mask));
 #endif
 
     union BPacked {
@@ -175,14 +173,10 @@ __device__ __forceinline__ void gemm_bm64_wfp4a8(
 
     auto decode_pair = [&](uint32_t p0, uint32_t p1, uint32_t& f0, uint32_t& s0,
                            uint32_t& f1, uint32_t& s1) {
-        if constexpr (kBf8Weights) {
-            f0 = p0 & bf8_mask;
-            s0 = __builtin_bitreverse32(p0) & bf8_mask;
-            f1 = p1 & bf8_mask;
-            s1 = __builtin_bitreverse32(p1) & bf8_mask;
-        } else {
-            wfp4a8_decode_fp4_pair(p0, p1, perm_c, f0, s0, f1, s1);
-        }
+        f0 = p0 & bf8_mask;
+        s0 = __builtin_bitreverse32(p0) & bf8_mask;
+        f1 = p1 & bf8_mask;
+        s1 = __builtin_bitreverse32(p1) & bf8_mask;
     };
 
     auto decode_n = [&]<int BUF, int N>() {
@@ -202,13 +196,13 @@ __device__ __forceinline__ void gemm_bm64_wfp4a8(
         const AReg* rows = a + (DirectA ? CUR : 0);
         #pragma unroll
         for (int mi = M0; mi < M1; ++mi) {
-            c[N][mi * 2 + 0] = mmac_fp8<char, kBf8Weights>(rows[mi].v[0], b_k0[0].v, c[N][mi * 2 + 0]);
-            c[N][mi * 2 + 1] = mmac_fp8<char, kBf8Weights>(rows[mi].v[0], b_k0[1].v, c[N][mi * 2 + 1]);
+            c[N][mi * 2 + 0] = mmac_fp8_bf8(rows[mi].v[0], b_k0[0].v, c[N][mi * 2 + 0]);
+            c[N][mi * 2 + 1] = mmac_fp8_bf8(rows[mi].v[0], b_k0[1].v, c[N][mi * 2 + 1]);
         }
         #pragma unroll
         for (int mi = M0; mi < M1; ++mi) {
-            c[N][mi * 2 + 0] = mmac_fp8<char, kBf8Weights>(rows[mi].v[1], b_k1[0].v, c[N][mi * 2 + 0]);
-            c[N][mi * 2 + 1] = mmac_fp8<char, kBf8Weights>(rows[mi].v[1], b_k1[1].v, c[N][mi * 2 + 1]);
+            c[N][mi * 2 + 0] = mmac_fp8_bf8(rows[mi].v[1], b_k1[0].v, c[N][mi * 2 + 0]);
+            c[N][mi * 2 + 1] = mmac_fp8_bf8(rows[mi].v[1], b_k1[1].v, c[N][mi * 2 + 1]);
         }
     };
 

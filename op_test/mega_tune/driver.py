@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -31,7 +32,7 @@ except ImportError:
     yaml = None  # type: ignore
 
 from aggregate_configs import aggregate_csv
-from runners import create_runner
+from runners import WFP4A8_PREFILL, WFP4A8_PREFILL_FORMATS, create_runner
 from worker_bench import (
     CSV_FIELDS,
     NO_PRUNE_HELP,
@@ -260,6 +261,42 @@ def _watch_worker(proc, hb_path: Path, case_name: str, args: argparse.Namespace)
     return None
 
 
+def _validate_prefill_run(cfg: Dict[str, Any], override: Optional[str], csv_path: Path,
+                          only_cases: Optional[set] = None) -> None:
+    """Validate before auto expansion, including when --emit-only skips workers."""
+    wfp4a8 = cfg.get("quant_mode") == "wfp4a8"
+    if not wfp4a8 and not override:
+        return
+    layout = cfg.get("buffer_layout")
+    cases = cfg.get("cases", [])
+    layouts = {case.get("buffer_layout") or layout for case in cases} or {layout}
+    prefill_only = wfp4a8 and layout in (None, WFP4A8_PREFILL) and layouts == {WFP4A8_PREFILL}
+    for item in [cfg, *cases]:
+        if (override or "return_format" in item) and not prefill_only:
+            raise ValueError("--combine-dtype and return_format require a WFP4A8 Prefill-only run")
+        if "return_format" in item and item["return_format"] not in WFP4A8_PREFILL_FORMATS:
+            raise ValueError(f"Invalid WFP4A8 Prefill return_format: {item['return_format']!r}")
+
+    if not layouts.intersection(("auto", WFP4A8_PREFILL)) or not csv_path.is_file():
+        return
+    # The driver aggregates the entire file, including rows from earlier runs.
+    # A Prefill-only invocation must never republish Decode or init_policy.
+    if only_cases and not prefill_only:
+        selected = {c["buffer_layout"] for c in expand_unified_cases(cfg, cases)
+                    if c["name"] in only_cases or c["name"].split("__", 1)[0] in only_cases}
+        prefill_only = selected == {WFP4A8_PREFILL}
+    default = cfg.get("return_format", "fp8")
+    formats = {case["name"]: case.get("return_format", default) for case in cases}
+    with csv_path.open(encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            if row.get("buffer_layout") == WFP4A8_PREFILL:
+                expected = override or formats.get(row.get("case_name"), default)
+                if row.get("return_format") != expected:
+                    raise ValueError(f"Prefill return format mismatch in {csv_path}. Use a separate output directory.")
+            elif prefill_only:
+                raise ValueError(f"Non-Prefill rows in {csv_path}. Use a separate output directory.")
+
+
 def _run_case_with_watchdog(
     case: Dict[str, Any],
     cfg: Dict[str, Any],
@@ -294,6 +331,9 @@ def _run_case_with_watchdog(
             "--repeats", str(args.repeats),
             "--port", str(args.base_port + attempt),
         ]
+        if case_layout == WFP4A8_PREFILL:
+            dtype = args.combine_dtype or case.get("return_format", cfg.get("return_format", "fp8"))
+            cmd.extend(["--combine-dtype", dtype])
         if "capacity" in case:
             cmd.extend(["--capacity", str(case["capacity"])])
         if args.resume or attempt > 0:
@@ -338,7 +378,6 @@ def expand_unified_cases(
     ``aggregate_configs.py`` then compares both layouts on overlap tokens and emits
     all Decode tables, Prefill CAP tables, and the crossover ``init_policy_CU<cu>.json``.
     """
-    from runners import WFP4A8_PREFILL as WFP4A8_PREFILL_BUFFER_LAYOUT
     from deepgemm.mega.tune.policy import WFP4A8_DECODE_MAX_TOKENS
 
     qmode = str(cfg.get("quant_mode", ""))
@@ -389,7 +428,7 @@ def expand_unified_cases(
                     continue
                 pre_case = dict(case)
                 pre_case["name"] = f"{case['name']}__prefill_cap{cap}"
-                pre_case["buffer_layout"] = WFP4A8_PREFILL_BUFFER_LAYOUT
+                pre_case["buffer_layout"] = WFP4A8_PREFILL
                 pre_case["capacity"] = cap
                 pre_case["tokens"] = sub_tokens
                 expanded.append(pre_case)
@@ -405,6 +444,7 @@ def parse_args() -> argparse.Namespace:
         default=str(Path(__file__).resolve().parents[2] / "deepgemm" / "mega" / "configs"),
     )
     p.add_argument("--only-cases", default="", help="Comma-separated case names to run")
+    p.add_argument("--combine-dtype", choices=WFP4A8_PREFILL_FORMATS, help="Override the WFP4A8 Prefill return format")
     p.add_argument("--cache-mode", default="cold", choices=["cold", "warm"])
     p.add_argument("--startup-timeout", type=float, default=300.0,
                    help="Seconds allowed for worker startup and preparation of each token bucket")
@@ -445,8 +485,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "raw_results.csv"
     hb_path = out_dir / "heartbeat.json"
-
     only_set = {x.strip() for x in args.only_cases.split(",") if x.strip()}
+    _validate_prefill_run(cfg, args.combine_dtype, csv_path, only_set)
     if not args.emit_only:
         expanded_all = expand_unified_cases(cfg, list(cfg["cases"]))
         selected_cases = [

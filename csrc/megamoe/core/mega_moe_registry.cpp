@@ -83,12 +83,8 @@ std::string format_kernel_id(const KernelDescriptor& d) {
         oss << "_mix4";
     }
     if (d.schedule == ExecSchedule::WFP4A8_PREFILL) {
-        const uint32_t bucket = d.input_bucket();
-        if (!bucket || d.traits != (kTraitFp8Return |
-                (bucket == 512 ? kTraitBucket512 : bucket == 1024 ? kTraitBucket1024 : kTraitBucket8192))) {
-            throw std::invalid_argument("Invalid WFP4A8 Prefill descriptor traits");
-        }
-        oss << "_b" << bucket << "_fp8";
+        oss << "_" << wfp4a8::variant_name(wfp4a8::descriptor_variant(d))
+            << "_" << wfp4a8::combine_name(wfp4a8::descriptor_combine(d));
     } else if ((d.traits & kTraitPackFused) == kTraitPackFused) {
         oss << "_pf";
     } else if (d.traits & kTraitPackScatter) {
@@ -191,20 +187,20 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
         d.ctas_per_cu = parse_unsigned_strict<uint8_t>(t.substr(1), kernel_id);
     }
 
-    // Prefill has a mandatory final bucket/return pair. Other schedules
+    // Prefill has a mandatory final variant/format pair. Other schedules
     // retain their original ID and descriptor hash.
     size_t end = tokens.size();
     if (d.schedule == ExecSchedule::WFP4A8_PREFILL) {
-        if (end < 7 || tokens.back() != "fp8") {
-            throw std::invalid_argument("Expected '_b<bucket>_fp8' in kernel_id: " + std::string(kernel_id));
+        if (end < 7) {
+            throw std::invalid_argument("Expected '_<variant>_<format>' in kernel_id: " + std::string(kernel_id));
         }
         end -= 2;
-        const auto bucket = tokens[end];
-        if (bucket == "b512")       d.traits = kTraitBucket512;
-        else if (bucket == "b1024") d.traits = kTraitBucket1024;
-        else if (bucket == "b8192") d.traits = kTraitBucket8192;
-        else throw std::invalid_argument("Invalid WFP4A8 Prefill bucket: " + std::string(bucket));
-        d.traits |= kTraitFp8Return;
+        const auto variant = wfp4a8::parse_variant(tokens[end]);
+        const auto combine = wfp4a8::parse_combine_type(tokens.back());
+        if (variant == wfp4a8::PrefillVariant::Generic && d.total_warps != 4 &&
+            combine != wfp4a8::CombineType::Bf16)
+            throw std::invalid_argument("Quantized generic Prefill requires four waves");
+        d.traits = wfp4a8::prefill_traits(variant, combine);
     }
     // Optional tail tokens
     for (size_t i = 5; i < end; ++i) {
@@ -388,12 +384,13 @@ void KernelRegistry::launch(KernelHandle handle,
     TORCH_CHECK(cu_mask_matches(meta->supported_cu_mask, num_cus),
                 "KernelRegistry: kernel ", meta->kernel_id,
                 " does not support num_cus=", num_cus);
-    // A Prefill handle and its launch parameters require a preprocessed buffer.
-    if (meta->buffer_layout == BufferLayout::WFP4A8_PREFILL ||
-        std::holds_alternative<Wfp4a8PrefillExtraLaunch>(rt.extra)) {
-        TORCH_CHECK(args.input_bucket != 0 && args.input_bucket == meta->desc.input_bucket(),
-                    "WFP4A8 Prefill kernel and input layout must match");
-    }
+    // Linear and manual Prefill inputs both accept a default LaunchConfig.
+    // Check the caller independently of the optional schedule overrides.
+    const bool prefill = meta->buffer_layout == BufferLayout::WFP4A8_PREFILL;
+    TORCH_CHECK(prefill == (args.prefill_input != wfp4a8::PrefillInputKind::Unset),
+                "WFP4A8 Prefill kernel and buffer must belong to the same phase");
+    TORCH_CHECK(prefill || !std::holds_alternative<Wfp4a8PrefillExtraLaunch>(rt.extra),
+                "WFP4A8 Prefill launch parameters require a Prefill kernel");
     if (meta->supports_runtime != nullptr) {
         TORCH_CHECK(meta->supports_runtime(args, rt, num_cus),
                     "KernelRegistry: kernel ", meta->kernel_id,
@@ -519,6 +516,13 @@ pybind11::dict launch_config_to_dict(const LaunchConfig& cfg) {
     return d;
 }
 
+void add_prefill_metadata(pybind11::dict& out, const KernelDescriptor& d) {
+    const auto variant = wfp4a8::descriptor_variant(d);
+    out["variant"]       = wfp4a8::variant_name(variant);
+    out["input_layout"]  = wfp4a8::input_layout(variant);
+    out["return_format"] = wfp4a8::combine_name(wfp4a8::descriptor_combine(d));
+}
+
 pybind11::dict descriptor_to_dict(const KernelDescriptor& d) {
     pybind11::dict s;
     s["schedule"]      = to_string(d.schedule);
@@ -537,8 +541,7 @@ pybind11::dict descriptor_to_dict(const KernelDescriptor& d) {
     s["l1_tail_mode"]  = to_string(d.l1_tail_mode);
     s["traits"]        = d.traits;
     if (d.schedule == ExecSchedule::WFP4A8_PREFILL) {
-        s["input_bucket"]  = d.input_bucket();
-        s["fp8_return"]    = (d.traits & kTraitFp8Return) != 0;
+        add_prefill_metadata(s, d);
     }
     return s;
 }
@@ -589,8 +592,7 @@ pybind11::dict list_mega_moe_kernels_py(
         entry["ctas_per_cu"]       = meta->desc.ctas_per_cu;
         entry["quant_group"]       = meta->desc.quant_group;
         if (meta->desc.schedule == ExecSchedule::WFP4A8_PREFILL) {
-            entry["input_bucket"]      = meta->desc.input_bucket();
-            entry["fp8_return"]        = (meta->desc.traits & kTraitFp8Return) != 0;
+            add_prefill_metadata(entry, meta->desc);
         }
         entry["supported_ndisp"]   = meta->supported_ndisp;
         result[pybind11::str(meta->kernel_id)] = std::move(entry);

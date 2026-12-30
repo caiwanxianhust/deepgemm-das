@@ -13,7 +13,7 @@ Implements:
       * E{e}_EP{ep}_TK{tk}_H{h}_IH{ih}_CU{cu}.json  (exact topology)
       * TK{tk}_H{h}_IH{ih}_CU{cu}.json              (shape-level mode across EP)
       * DEFAULT_CU{cu}.json                         (layout-wide fallback mode)
-  - WFP4A8 prefill: exact topology and capacity only, indexed by measured local T
+  - WFP4A8 prefill: exact topology, capacity and return format, indexed by measured local T
   - Markdown summary report with per-bucket speedup vs __cpp_heuristic__
 """
 
@@ -530,10 +530,13 @@ def aggregate_csv(
     # A prefill SymmBuffer fixes the input order and return format across all
     # forwards. Never mix capacities or publish contradictory metadata.
     prefill_buckets: Dict[Tuple[Any, ...], int] = {}
+    prefill_cases = sidecar_meta.get("prefill_cases", {})
+    prefill_layouts: Dict[Tuple[Any, ...], str] = {}
 
     def _row_gkey(r: Dict[str, Any]) -> Tuple[Any, ...]:
         prefill = r["buffer_layout"] == "wfp4a8_prefill"
         capacity = int(r["capacity"]) if prefill else 0
+        return_format = r["return_format"] if prefill else ""
         key = (
             r["arch"],
             int(r["num_cus"]),
@@ -547,6 +550,7 @@ def aggregate_csv(
             int(r["hidden"]),
             int(r["intermediate_hidden"]),
             capacity,
+            return_format,
         )
         if prefill:
             bucket = int(r["input_bucket"])
@@ -555,10 +559,28 @@ def aggregate_csv(
             if (capacity % 64 or not 0 < tokens <= capacity
                     or float(r["expected_tokens_per_expert"]) != expected
                     or bucket not in (512, 1024, 8192)
-                    or r["return_format"] != "fp8" or int(r["l1_ngroup"]) != 1):
+                    or return_format not in ("fp8", "int8", "bf16") or int(r["l1_ngroup"]) != 1):
                 raise ValueError(f"Invalid WFP4A8 prefill contract for {key}")
-            if prefill_buckets.setdefault(key, bucket) != bucket:
+            if prefill_buckets.get(key, bucket) != bucket:
                 raise ValueError(f"Conflicting input buckets for {key}")
+            # A real run records its input order and eligible kernels together.
+            # Standalone CSV imports lack that manifest. Accept only known
+            # specializations there, never the retired b<capacity> IDs.
+            case = prefill_cases.get(r.get("case_name"), {})
+            layout = case.get("input_layout", "linear" if bucket == 512 else "k8")
+            if layout not in ("linear", "k8") or prefill_layouts.get(key, layout) != layout:
+                raise ValueError(f"Invalid or conflicting Prefill input layout for {key}")
+            kid = r["kernel_id"] or ""
+            if kid != CPP_HEURISTIC_ID:
+                allowed = case.get("kernel_ids")
+                if allowed is None:
+                    variants = ("m80",) if layout == "linear" else ("matrix", "overlap")
+                    allowed = {f"wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_{v}_{return_format}"
+                               for v in variants}
+                if kid not in allowed or not kid.startswith("wfp4a8_prefill.") or not kid.endswith(f"_{return_format}"):
+                    raise ValueError(f"Prefill kernel {kid!r} does not match the buffer or return format")
+            prefill_layouts[key] = layout
+            prefill_buckets[key] = bucket
         return key
 
     grouped: Dict[Tuple[Any, ...], Dict[float, List[Dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
@@ -598,6 +620,20 @@ def aggregate_csv(
     for r in rows_ok:
         grouped[_row_gkey(r)][float(r["expected_tokens_per_expert"])].append(r)
 
+    # The crossover policy has no topology or return-format dimension.
+    # Reject incompatible inputs before writing any table, even for --emit-only.
+    if prefill_buckets and any(r.get("quant_mode") == "wfp4a8" and r.get("buffer_layout") == "decode_phased"
+                               for r in rows_all):
+        topologies = {}
+        for arch, cu, mode, transport, _, layout, e, ep, tk, h, ih, _, fmt in grouped:
+            if mode != "wfp4a8":
+                continue
+            if layout == "wfp4a8_prefill" and fmt != "fp8":
+                raise ValueError("Tune INT8 and BF16 returns in a separate Prefill-only run")
+            shape = (arch, cu, transport, tk, h, ih)
+            if topologies.setdefault(shape, (e, ep)) != (e, ep):
+                raise ValueError(f"Conflicting expert topologies in WFP4A8 crossover for {shape}")
+
     written_paths: List[Path] = []
     shape_buckets_pool: Dict[Tuple[Any, ...], List[Dict[str, Dict[str, Any]]]] = defaultdict(list)
     default_buckets_pool: Dict[Tuple[Any, ...], List[Dict[str, Dict[str, Any]]]] = defaultdict(list)
@@ -606,7 +642,7 @@ def aggregate_csv(
         md_lines.append(f"> Warning: skipped {skipped_bad_rows} malformed CSV row(s) during aggregation.\n")
 
     for gkey, epe_map in sorted(grouped.items()):
-        arch, num_cus, qmode, transport, wlayout, blayout, E, EP, TK, H, IH, capacity = gkey
+        arch, num_cus, qmode, transport, wlayout, blayout, E, EP, TK, H, IH, capacity, return_format = gkey
         buckets, rep_rows = _select_with_hysteresis(
             epe_map,
             min_gain=min_gain,
@@ -619,7 +655,8 @@ def aggregate_csv(
         out_dir.mkdir(parents=True, exist_ok=True)
 
         cap_suffix = f"_CAP{capacity}" if capacity else ""
-        exact_path = out_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}{cap_suffix}_CU{num_cus}.json"
+        fmt_suffix = f"_{return_format}" if capacity and return_format != "fp8" else ""
+        exact_path = out_dir / f"E{E}_EP{EP}_TK{TK}_H{H}_IH{IH}{cap_suffix}_CU{num_cus}{fmt_suffix}.json"
         meta_obj: Dict[str, Any] = {
             "arch": arch,
             "num_cus": num_cus,
@@ -642,7 +679,8 @@ def aggregate_csv(
         if capacity:
             meta_obj.update(
                 **meta_obj["shape"], capacity=capacity, input_bucket=prefill_buckets[gkey],
-                return_format="fp8", l1_ngroup=1, scale_mode="channelwise_fp32",
+                input_layout=prefill_layouts[gkey],
+                return_format=return_format, l1_ngroup=1, scale_mode="channelwise_fp32",
                 bucket_key="tokens_per_rank",
             )
             del meta_obj["empty_rank_policy"]

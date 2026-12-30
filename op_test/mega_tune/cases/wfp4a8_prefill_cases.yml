@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: MIT
 
-# V4.1 EP8, automatic BM64 prefill, NG1, raw channelwise weight scales.
+# BM64 Prefill, NG1, raw channelwise weight scales.
 # Keep exact-size runs and the long-lived 8192 buffer in distinct contracts.
+# Use a separate output directory for each --combine-dtype.
 quant_mode: wfp4a8
 weight_layout: hipc_n32_tile256_bf8
 buffer_layout: wfp4a8_prefill
@@ -43,3 +44,41 @@ cases:
     name: v41_ep8_cap8192
     capacity: 8192
     tokens: [256, 512, 1024, 2048, 4096, 8192]
+
+  - <<: *v41
+    name: v41_ep8_cap6144
+    capacity: 6144
+    tokens: [1024, 2048, 4096, 6144]
+
+  - <<: *v41
+    name: v41_ep8_cap20480
+    capacity: 20480
+    tokens: [1024, 2048, 4096, 8192, 10240, 20480]
+
+  - <<: *v41
+    name: v41_ep4_cap4096
+    num_ranks: 4
+    capacity: 4096
+    tokens: [1024, 2048, 4096]
+
+  - <<: *v41
+    name: e192_ep4_cap4096
+    num_experts: 192
+    num_ranks: 4
+    capacity: 4096
+    tokens: [1024, 2048, 4096]
+
+  - <<: *v41
+    name: dspark_ep8_cap4096
+    num_topk: 3
+    capacity: 4096
+    tokens: [1024, 2048, 4096]
+
+  - name: v42_ep8_cap4096
+    num_experts: 256
+    num_ranks: 8
+    num_topk: 8
+    hidden: 6144
+    intermediate_hidden: 2048
+    capacity: 4096
+    tokens: [1024, 2048, 4096]

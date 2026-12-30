@@ -18,7 +18,9 @@
 namespace deep_gemm::mega::wfp4a8 {
 
 inline constexpr uint32_t kW8MergedTailRows = 16;
+template <bool kTuneV41 = false>
 __host__ __device__ constexpr uint32_t wfp4a8_ten_count(uint32_t rows) {
+    if constexpr (kTuneV41) return 0u;
     const uint32_t n = (rows + 159u) / 160u;
     return rows > 128u * n ? n : 0u;
 }
@@ -39,9 +41,27 @@ struct Wfp4a8FoldTile {
     uint32_t valid;
     uint32_t bias;
 };
+template <bool kTuneV41 = false>
 __host__ __device__ constexpr Wfp4a8FoldTile wfp4a8_fold_tile(
         uint32_t rows, uint32_t m, uint32_t valid) {
-    const uint32_t wide = wfp4a8_ten_count(rows);
+    if constexpr (kTuneV41) {
+        if (rows == 0) return {0u, 0u};
+        const uint32_t q = (rows - 1u) >> 7;
+        const uint32_t d = ((rows - 1u) >> 4 & 7u) + 1u;
+        const uint32_t tile = m >> 1;
+        // The final 1..128 rows need d extra M16 panels. If q full
+        // tiles can absorb them, widen the last d tiles to M144 and
+        // skip the tail ticket. Bias counts extra rows before this tile.
+        const uint32_t left = d <= q ? q - d : q;
+        const bool wide = tile >= left && tile < q;
+        const uint32_t bias = wide ? ((tile - left) << 4) : 0u;
+        const uint32_t start = (tile << 7) + bias;
+        const uint32_t width = wide ? 144u : 128u;
+        const bool skip = tile > q || (tile == q && d <= q);
+        const uint32_t len = rows - start;
+        return {skip ? 0u : (len < width ? len : width), bias};
+    }
+    const uint32_t wide = wfp4a8_ten_count<kTuneV41>(rows);
     if (wide) {
         // All 128-row tiles start at multiples of 64. Then 160-row
         // tiles may start at row 0 or 32 of a physical block. Last,
@@ -77,7 +97,8 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L2_SHAPE_N, uint32_t L2_SHAPE_K,
           uint32_t kExpertsPerLaneCap,
           uint32_t kL1NGroup, bool kShareSchedulerTables,
-          uint32_t kPairedMBlocks = 0, bool kL2LargeMFirst = false, bool kFoldTickets = false>
+          uint32_t kPairedMBlocks = 0, bool kL2LargeMFirst = false, bool kFoldTickets = false,
+          bool kTuneV41 = false>
 struct MegaMoEScheduler {
     static constexpr bool kPairPreemptM = kPairedMBlocks != 0;
     // Compile-time constants from shapes
@@ -146,6 +167,38 @@ struct MegaMoEScheduler {
                 return ticket_prefix_value(e);
         };
         const uint32_t epr = get_num_experts_per_rank();
+        // The registered V4.1 EP8 shape fits in one wave (48 experts).
+        // Lanes 48..63 repeat the final prefix, so an exhausted ticket
+        // passes all 64 upper bounds, including those of empty experts.
+        if constexpr (kTuneV41 && kFoldTickets && !kUseL2Order) {
+            if (!begin) {
+                uint32_t lane;
+                asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0\n\t"
+                             "v_mbcnt_hi_u32_b32 %0, -1, %0" : "=v"(lane));
+                const uint32_t count = smem_m_prefix[kPrefixEntries + lane + 1u];
+                const uint32_t before = smem_m_prefix[kPrefixEntries + lane];
+                const uint32_t pool = smem_m_prefix[lane];
+                const uint32_t rows = smem_expert_counts[lane * kExpertsPerLaneCap];
+                // Each lane holds an exclusive ticket bound. Count
+                // ranges ending at or before this ticket to select its expert.
+                const uint32_t who = __popcll(__ballot(count * ns <= ticket));
+                if (who == 64u) return false;
+                const uint32_t base = __builtin_amdgcn_readlane(before, who);
+                const uint32_t size = __builtin_amdgcn_readlane(count, who) - base;
+                const uint32_t rel = ticket - base * ns;
+                // Each N panel owns size M tiles. Count whole panels
+                // before rel and convert the remainder to logical M64 units.
+                n = __popcll(__ballot((lane + 1u) * size <= rel));
+                m = (rel - n * size) * kPairedMBlocks;
+                expert = who;
+                current_local_expert_idx = who;
+                current_num_tokens = __builtin_amdgcn_readlane(rows, who);
+                current_pool_block_offset = __builtin_amdgcn_readlane(pool, who);
+                m_block_idx = m;
+                n_block_idx = n;
+                return true;
+            }
+        }
         const uint32_t start = work_prefix(begin);
         if (ticket >= (work_prefix(epr)-start)*ns) return false;
         const uint32_t target = __builtin_amdgcn_readfirstlane(ticket/ns + start);
@@ -182,8 +235,14 @@ struct MegaMoEScheduler {
     uint32_t m_block_idx = 0;
     uint32_t n_block_idx = 0;
 
-    __device__ MegaMoEScheduler(const HCUMegaMoeWorkspace& ws, uint32_t* counts)
-        : workspace(ws), smem_expert_counts(counts) {}
+    // Static instances keep compile-time divisors. A zero-shape instance
+    // gets the actual N tile counts once, before it starts claiming work.
+    const uint32_t l1_tiles, l2_tiles;
+
+    __device__ MegaMoEScheduler(const HCUMegaMoeWorkspace& ws, uint32_t* counts,
+                               uint32_t l1 = kNumL1TileNs, uint32_t l2 = kNumL2BlockNs)
+        : workspace(ws), smem_expert_counts(counts),
+          l1_tiles(kNumL1TileNs ? kNumL1TileNs : l1), l2_tiles(kNumL2BlockNs ? kNumL2BlockNs : l2) {}
 
     __device__ uint32_t get_stored_expert_count(uint32_t i) const {
         return smem_expert_counts[lane_id() * kExpertsPerLaneCap + i];
@@ -261,6 +320,27 @@ struct MegaMoEScheduler {
         return constexpr_min(remaining, kPairRows);
     }
 
+    // Both GEMMs consume the same physical rows. Ticket masks still use
+    // the logical M64 block, independent of the folded row displacement.
+    struct MTile {
+        uint32_t valid, bias, expert_rows;
+    };
+
+    __device__ __forceinline__ MTile resolve_m_tile(uint32_t m_blk) const {
+        const uint32_t valid = [&] {
+            if constexpr (kPairPreemptM)
+                return __builtin_amdgcn_readfirstlane(get_valid_paired_m<kW8MergedTailRows>());
+            else
+                return get_valid_m();
+        }();
+        if constexpr (kFoldTickets) {
+            const uint32_t rows = __builtin_amdgcn_readfirstlane(current_num_tokens);
+            const auto tile = wfp4a8_fold_tile<kTuneV41>(rows, m_blk, valid);
+            return {tile.valid, tile.bias, rows};
+        }
+        return {valid, 0, 0};
+    }
+
     __device__ __forceinline__ void build_expert_recv_count() {
         const uint32_t epr = get_num_experts_per_rank();
         const uint32_t epl = get_num_experts_per_lane();
@@ -310,7 +390,7 @@ struct MegaMoEScheduler {
                     if constexpr (kFoldTickets) {
                         static_assert(kPairRows == 128 && !kL2LargeMFirst && kW8MergedTailRows == 16);
                         pair_inclusive -= static_cast<uint32_t>(wfp4a8_fold_width(rows) != 0u);
-                        const uint32_t wide = wfp4a8_ten_count(rows);
+                        const uint32_t wide = wfp4a8_ten_count<kTuneV41>(rows);
                         if (wide) pair_inclusive = wide;
                     }
                 }
@@ -390,12 +470,13 @@ struct MegaMoEScheduler {
     // Each wave claims consecutive rows of this expert range. Tickets count
     // real rows within the segment. Pool offsets still count physical M64
     // blocks from expert zero, including padding at every expert boundary.
-    template <typename Func>
+    template <bool PairClaim = false, typename Func>
     __device__ void for_each_pulled_token(uint32_t expert_begin, uint32_t expert_end,
                                           uint32_t* pull_next, Func&& func) {
-        // W8 uses one row per claim to spread the prefix across more waves.
-        // W4 keeps four rows to amortize the counter update.
-        constexpr uint32_t kPullChunk = kPairPreemptM ? 1 : 4;
+        // A V4.1 pair claims consecutive positions in the flattened
+        // segment. Only the final claim can be short. Pool rows
+        // still skip padding at every expert boundary.
+        constexpr uint32_t kPullChunk = kPairPreemptM ? (PairClaim ? 2 : 1) : 4;
         uint32_t rows = 0;
         #pragma unroll
         for (uint32_t i = 0; i < kExpertsPerLaneCap; ++i) {
@@ -437,19 +518,19 @@ struct MegaMoEScheduler {
         }
     }
 
-    // Total L1 work units over every expert, each worth kNumL1TileNs tiles
+    // Total L1 work units over every expert, each worth l1_tiles tiles
     // (kL1NGroup n_blk collapsed into one 256/768-column quant group).
     // All lanes of the calling wave must enter. KA-W4A8-FULL-PREEMPT
     __device__ uint32_t l1_preempt_tile_count() {
 #if DG_W4A8_SCHED_OPT
         if constexpr (kUsePrefixScheduler)
-            return ticket_prefix_value(get_num_experts_per_rank()) * kNumL1TileNs;
+            return ticket_prefix_value(get_num_experts_per_rank()) * l1_tiles;
 #endif
         uint32_t total = 0;
         const uint32_t epr = get_num_experts_per_rank();
         for (uint32_t e = 0; e < epr; ++e) {
             const uint32_t num_m = ceil_div_u32(get_num_tokens(e), BLOCK_M);
-            total += num_m * kNumL1TileNs;
+            total += num_m * l1_tiles;
         }
         return total;
     }
@@ -461,13 +542,13 @@ struct MegaMoEScheduler {
                                           uint32_t& expert, uint32_t& m, uint32_t& n) {
 #if DG_W4A8_SCHED_OPT
         if constexpr (kUsePrefixScheduler)
-            return claim_prefix(ticket,0,kNumL1TileNs,expert,m,n);
+            return claim_prefix(ticket,0,l1_tiles,expert,m,n);
 #endif
         uint32_t left = ticket;
         const uint32_t epr = get_num_experts_per_rank();
         for (uint32_t e = 0; e < epr; ++e) {
             const uint32_t num_m = ceil_div_u32(get_num_tokens(e), BLOCK_M);
-            const uint32_t tiles = num_m * kNumL1TileNs;
+            const uint32_t tiles = num_m * l1_tiles;
             if (left < tiles) {
                 n = left / num_m;
                 m = left - n * num_m;
@@ -488,13 +569,13 @@ struct MegaMoEScheduler {
 #if DG_W4A8_SCHED_OPT
         if constexpr (kUsePrefixScheduler)
             return (ticket_prefix_value(get_num_experts_per_rank()) -
-                    ticket_prefix_value(preempt_from)) * kNumL2BlockNs;
+                    ticket_prefix_value(preempt_from)) * l2_tiles;
 #endif
         uint32_t total = 0;
         const uint32_t epr = get_num_experts_per_rank();
         for (uint32_t e = preempt_from; e < epr; ++e) {
             const uint32_t num_m = ceil_div_u32(get_num_tokens(e), BLOCK_M);
-            total += num_m * kNumL2BlockNs;
+            total += num_m * l2_tiles;
         }
         return total;
     }
@@ -528,21 +609,21 @@ struct MegaMoEScheduler {
             const uint32_t epr = get_num_experts_per_rank();
             if (preempt_from >= epr) return false;
             const uint32_t large_tickets = (l2_prefix_value(kL2LargePrefix, epr) -
-                l2_prefix_value(kL2LargePrefix, preempt_from)) * kNumL2BlockNs;
+                l2_prefix_value(kL2LargePrefix, preempt_from)) * l2_tiles;
             const bool small = ticket >= large_tickets;
             return claim_prefix<true>(small ? ticket - large_tickets : ticket,
-                preempt_from, kNumL2BlockNs, expert, m, n,
+                preempt_from, l2_tiles, expert, m, n,
                 small ? kL2SmallPrefix : kL2LargePrefix, small);
         }
         if constexpr (kUsePrefixScheduler)
-            return claim_prefix(ticket,preempt_from,kNumL2BlockNs,expert,m,n);
+            return claim_prefix(ticket,preempt_from,l2_tiles,expert,m,n);
 #endif
         uint32_t left = ticket;
         const uint32_t epr = get_num_experts_per_rank();
         for (uint32_t e = preempt_from; e < epr; ++e) {
             const uint32_t tok = get_num_tokens(e);
             const uint32_t num_m = ceil_div_u32(tok, BLOCK_M);
-            const uint32_t tiles = num_m * kNumL2BlockNs;
+            const uint32_t tiles = num_m * l2_tiles;
             if (left < tiles) {
                 n = left / num_m;
                 m = left - n * num_m;

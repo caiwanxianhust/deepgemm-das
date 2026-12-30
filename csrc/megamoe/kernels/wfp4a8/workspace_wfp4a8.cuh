@@ -37,12 +37,17 @@ struct HCUMegaMoeWorkspace {
                         const uint32_t num_ranks,
                         const uint32_t num_experts,
                         const uint32_t num_max_tokens_per_rank,
-                        const uint32_t num_topk)
+                        const uint32_t num_topk, const uint32_t fixed_ranks = 0)
         : base(base),
           num_ranks(num_ranks), num_experts(num_experts),
           num_max_tokens_per_rank(num_max_tokens_per_rank) {
         num_experts_per_rank = num_experts / num_ranks;
-        num_max_recv_tokens_per_expert = num_ranks * num_max_tokens_per_rank;
+        // Each (expert, source rank) can receive all TopK routes, including
+        // duplicates. Preserve the existing stride when TopK fits in EP.
+        // Known EP8 tiles can fold the test without assuming anything
+        // about rank-dependent addressing elsewhere in the kernel.
+        const bool widen = num_topk > fixed_ranks && num_topk > num_ranks;
+        num_max_recv_tokens_per_expert = (widen ? num_topk : num_ranks) * num_max_tokens_per_rank;
         const uint32_t num_max_pool_tokens = get_num_max_pool_tokens(
             num_ranks, num_max_tokens_per_rank, num_topk, num_experts_per_rank);
         num_max_pool_blocks = num_max_pool_tokens / kMinCandidateBlockM;

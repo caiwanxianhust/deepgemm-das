@@ -9,6 +9,8 @@ By default, all modes use one EP rank per device visible to PyTorch.
 The CI modes run all token counts by default.
 
     python3 op_test/ci_test/test_mega_moe_wfp4a8.py --acc
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py --acc-runtime --num-ranks 4
+    python3 op_test/ci_test/test_mega_moe_wfp4a8.py --acc --num-ranks 8 --tokens 4096 --combine-dtype int8
     python3 op_test/ci_test/test_mega_moe_wfp4a8.py --per
     python3 op_test/ci_test/test_mega_moe_wfp4a8.py --per --num-ranks 4 --tokens 512
 
@@ -169,6 +171,46 @@ def worker(rank_idx, args, results=None):
     dist.init_process_group("nccl", rank=rank_idx, world_size=args.num_ranks)
     torch.cuda.set_device(rank_idx)
     try:
+        if getattr(args, "acc_runtime", False):
+            # Check the native boundary before allocating a buffer. The same
+            # validation protects direct callers and SymmBuffer construction.
+            for shape, message in (
+                ((3, 48, 64, 1, 512, 256), "EP"),
+                ((1, 129, 64, 1, 512, 256), "experts per rank"),
+                ((2, 16, 64, 9, 512, 256), "TopK"),
+                ((1, 32, 64, 0, 512, 256), "TopK"),
+                ((1, 64, 64, 33, 512, 256), "TopK"),
+                ((4, 64, 64, 257, 512, 256), "TopK"),
+                ((1, 32, 64, 1, 768, 256), "divisible by 512"),
+                ((1, 32, 64, 1, 512, 384), "divisible by 256"),
+                ((1, 32, 64, 1, 512, 3328), "3072"),
+                ((1, 32, 1 << 22, 1, 512, 256), "capacity"),
+            ):
+                try:
+                    megamoe._C.wfp4a8_prefill_config(*shape)
+                except RuntimeError as exc:
+                    assert message in str(exc), (shape, exc)
+                else:
+                    raise AssertionError(f"Invalid Prefill shape accepted: {shape}")
+
+            # A half-wave Pull, an odd number of L2 panels, and both ends
+            # of the scheduler's TopK and local expert ranges.
+            for t, h, ih, k, epr, dtype in (
+                (17, 512, 256, 1, 3, None),
+                (65, 1536, 512, 12, 16, "fp8"),
+                (3, 1024, 256, 32, 32, "int8"),
+                (63, 512, 3072, 3, 4, "bf16"),
+                (4, 512, 256, 31, 128, None),
+                # A known H/IH/TopK with an unregistered expert partition must
+                # accept generic FP8 rather than a fixed-shape BF16 fallback.
+                (17, 5120, 2304, 6, 8, "fp8"),
+            ):
+                case = argparse.Namespace(**vars(args))
+                case.hidden, case.intermediate_hidden, case.topk = h, ih, k
+                case.local_experts = epr
+                case.combine_dtype, case.capacity = dtype, t + 1
+                run_case(rank_idx, case, t)
+            return
         # Keep each case's tensors and symmetric buffer local to that case.
         tokens = [args.tokens] if isinstance(args.tokens, int) else args.tokens
         timings = [run_case(rank_idx, args, t) for t in tokens]
@@ -202,6 +244,9 @@ def run_case(rank_idx, args, t_local):
     topk_ids = topk_ids.to(torch.int64).contiguous()
     topk_weights = topk_weights.to(torch.float32).contiguous()
     del score
+    if getattr(args, "acc_runtime", False):
+        # Mask one slot with a nonzero weight. The other expert IDs stay unique.
+        topk_ids[0, 0] = -1
 
     # All 16 FP4 E2M1 codes (0..15).
     w13_codes = torch.randint(
@@ -222,14 +267,18 @@ def run_case(rank_idx, args, t_local):
             args.clamp, l1_ngroup,
         )
 
+    # Use the original FP4 codes above. The kernel consumes Packed8 and the
+    # matching reordered L1 scales, so keep the returned pairs intact.
     l1_weights, l2_weights = megamoe.transform_weights_for_mega_moe(
-        (w13_codes, w13_scale), (w2_codes, w2_scale), mode=mode
+        (w13_codes, w13_scale), (w2_codes, w2_scale), mode=mode, tile256=True
     )
     del w13_codes, w2_codes, w13_scale, w2_scale
     torch.cuda.empty_cache()
 
     sym_buffer = megamoe.get_symm_buffer_for_mega_moe(
-        group, num_experts, t_local, topk, hidden, ih, mode=mode
+        group, num_experts, getattr(args, "capacity", None) or t_local, topk, hidden, ih, mode=mode,
+        combine_dtype=getattr(args, "combine_dtype", None),
+        wfp4a8_decode=False if getattr(args, "acc_runtime", False) or args.combine_dtype else None,
     )
     y = torch.zeros(t_local, hidden, device=device, dtype=torch.bfloat16)
 
@@ -248,6 +297,9 @@ def run_case(rank_idx, args, t_local):
     )
     torch.cuda.synchronize()
 
+    if getattr(args, "acc_runtime", False):
+        assert torch.equal(sym_buffer.topk_idx[:t_local], topk_ids)
+        assert torch.equal(sym_buffer.topk_weights[:t_local], topk_weights)
     finite = bool(torch.isfinite(out.float()).all().item())
     # Per-rank effective GEMM FLOPs: tokens * topk * (2*H*2*IH + 2*IH*H) = 6 * T * topk * H * IH
     flops = 6.0 * t_local * topk * hidden * ih
@@ -291,6 +343,8 @@ def add_case_arguments(p):
     p.add_argument("--intermediate-hidden", type=int, default=2304)
     p.add_argument("--topk", type=int, default=6)
     p.add_argument("--ngroup", type=int, default=1)
+    p.add_argument("--combine-dtype", choices=("fp8", "int8", "bf16"),
+                   help="Prefill peer writeback format (default: automatic)")
     p.add_argument("--clamp", type=float, default=10.0)
     p.add_argument("--fast-math", action="store_true", default=True)
     p.add_argument("--no-fast-math", dest="fast_math", action="store_false")
@@ -304,6 +358,8 @@ def parse_args():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--acc", action="store_true",
                       help="check every rank against the distributed PyTorch reference")
+    mode.add_argument("--acc-runtime", action="store_true",
+                      help="check generic fused Prefill shapes and rejection of unsupported dimensions")
     mode.add_argument("--per", action="store_true",
                       help="benchmark and write test_mega_moe_wfp4a8.csv in the current directory")
     mode.add_argument("--bench-only", action="store_true", help="standalone benchmark without CSV output")
@@ -313,6 +369,7 @@ def parse_args():
     parser.add_argument("--num-ranks", type=int, help="EP size (default: all visible devices)")
     parser.add_argument("--tokens", type=int, help="run a single token count per rank")
     parser.add_argument("--peak-tflops", type=float, help="override the single-device FP8 peak")
+    parser.add_argument("--capacity", type=int, help="allocate a fixed per-rank capacity independently of --tokens")
     add_case_arguments(parser)
     args = parser.parse_args()
     if args.ranks is not None:
@@ -328,7 +385,15 @@ def parse_args():
         parser.error(f"requested {args.num_ranks} ranks but only {device_count} devices are visible to PyTorch")
     if args.tokens is None:
         args.tokens = TOKENS if args.acc or args.per else 512
+        if isinstance(args.tokens, tuple) and args.combine_dtype in ("fp8", "int8"):
+            args.tokens = (256, 512, 1024, 2048, 4096, 8192)
+    if args.capacity is not None:
+        largest = args.tokens if isinstance(args.tokens, int) else max(args.tokens)
+        if args.capacity <= 0 or (args.capacity + 63) // 64 * 64 < largest:
+            parser.error("--capacity must cover all requested token counts")
     args.bench_only = args.per or args.bench_only
+    if args.acc_runtime and (args.ngroup != 1 or not args.fast_math):
+        parser.error("--acc-runtime uses G256 and fast math")
     if not __debug__:
         parser.error("CI requires assertions. Disable Python optimization (-O or PYTHONOPTIMIZE).")
     if args.num_ranks <= 0 or (isinstance(args.tokens, int) and args.tokens <= 0):

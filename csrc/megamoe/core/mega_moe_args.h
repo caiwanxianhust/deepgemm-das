@@ -17,6 +17,13 @@ struct hip_bfloat16 { uint16_t data; };
 
 namespace deep_gemm::mega {
 
+namespace wfp4a8 {
+// Only the Prefill entry can supply a valid input. Decode and other
+// callers leave it Unset, even when their LaunchConfig is empty.
+enum class PrefillInputKind : uint8_t { Unset, ManualLinear, Linear, K8 };
+struct PrefillLaunch;
+}  // namespace wfp4a8
+
 // Unified Host Wrapper tensor & problem-size payload (POD, zero-copy).
 struct MegaMoeTensorArgs {
     hip_bfloat16* y                       = nullptr;
@@ -34,7 +41,6 @@ struct MegaMoeTensorArgs {
     int32_t       num_ranks               = 0;
     int32_t       num_tokens              = 0;
     int32_t       num_max_tokens_per_rank = 0;
-    int32_t       input_bucket            = 0;        // Layout used by WFP4A8 preprocess
     int32_t       num_topk                = 0;
     int32_t       hidden                  = 0;
     int32_t       intermediate_hidden     = 0;
@@ -45,6 +51,10 @@ struct MegaMoeTensorArgs {
 
     uint64_t*     prof_ptr                = nullptr;  // Unified / Decode phase profiling ptr
     void*         aux_diag_ptr            = nullptr;  // W4A8 BlockTimer / extra diagnostics
+
+    // Host-only state borrowed for the duration of registry.launch().
+    wfp4a8::PrefillInputKind prefill_input = wfp4a8::PrefillInputKind::Unset;
+    wfp4a8::PrefillLaunch* prefill         = nullptr;
 
     // Optional fused Preprocess + Push inputs (WFP4A8 decode: when x_bf16 != nullptr,
     // quantize BF16 -> FP8 in registers and push directly without separate preprocess).

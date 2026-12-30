@@ -92,6 +92,10 @@ static constexpr int kLCMCandidateBlockM = 384;
 
 // HCU warp size
 static constexpr int kWarpSize = 64;
+// Dispatch handles at least two complete tokens per wave. The W4 L2
+// scale table holds up to 12 groups of 256 columns plus one padding row.
+static constexpr int kPrefillMaxTopK = kWarpSize / 2;
+static constexpr int kPrefillMaxIH = 12 * 256;
 
 // MFMA tile constants (from V1 gemm_channelwise_stage)
 static constexpr int kMfmaM = 16;

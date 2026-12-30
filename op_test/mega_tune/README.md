@@ -4,7 +4,7 @@
 
 > **当前状态说明**
 > - **WFP4A8 Push Decode** 已接入 gfx938（支持 V4.1、V4.2 特化及对齐形状 Generic 兜底）。CTA 数由各 tile 固定，原 Pull 的 `overlap_threshold` 和 `pull_blocks` 已退役，支持可选 `split_k_threshold`。配置表位于 `deepgemm/mega/configs/gfx938/wfp4a8/ipc/hipc_n32_tile256_bf8/decode_phased/`。
-> - **WFP4A8 Prefill** 已接入 BM64、Packed8、NG1、FP8 回传实例。调优按固定容量隔离，未命中表时使用对应布局的 C++ 默认值。使用流程见 [Prefill 调优](#prefill)。
+> - **WFP4A8 Prefill** 支持 BM64、Packed8、NG1 特化实例，分别调优 FP8、INT8 和 BF16 回传。通用融合路径使用原生默认调度。使用流程见 [Prefill 调优](#prefill)。
 > - FP8、INT8、W4A8 沿用原有路径。
 > - 如果要把其他精度接入这套调优流程，请看 [**接入指南（ADAPTATION_GUIDE.md）**](ADAPTATION_GUIDE.md)。
 
@@ -101,7 +101,11 @@ python3 op_test/mega_tune/driver.py \
 <a id="prefill"></a>
 ### WFP4A8 Prefill 调优
 
-用例 [wfp4a8_prefill_cases.yml](cases/wfp4a8_prefill_cases.yml) 选择 `quant_mode: wfp4a8` 和 `buffer_layout: wfp4a8_prefill`。不传布局的旧 WFP4A8 调优用例默认选择 `decode_phased`。线上建 buffer 仍按 `wfp4a8_decode` 和 `DG_MEGA_WFP4A8_DECODE` 选择阶段。显式指定 `wfp4a8_decode=False` 时，T=256 也能用 Prefill。
+用 [统一用例](cases/wfp4a8_unified_cases.yml) 比较 Decode 和 Prefill。在两者都支持的档位，自动选路遵循统一离线调优生成的阶段策略。创建 SymmBuffer 时按对齐容量选择阶段，每次前向按实际输入行数 T 在该阶段内选核。
+
+原 CU72 Prefill 表中的 `b512_fp8`、`b1024_fp8` 和 `b8192_fp8` 对应旧实例。原始文件保留为 `.json.retired`，不会参与 AOT 裁剪、打包或选核。该设备重新调优前，Prefill 使用原生默认实例。更新时请在目标设备上用新扩展重新生成并回放，不能直接替换旧表中的实例名。
+
+用 [Prefill 专用用例](cases/wfp4a8_prefill_cases.yml) 分别调优三种回传格式。专用任务固定 `wfp4a8_decode=False`，仅生成 Prefill 精确表。默认 FP8。可通过 YAML 顶层或单个 case 的 `return_format` 选择格式，命令行 `--combine-dtype` 优先。统一和 Decode 任务都不接受该覆盖项。每次更换格式或拓扑时使用独立的输出目录，重新生成配置时保持同样的选项。
 
 ```bash
 # 在目标设备检查 V4.1 EP8 容量为 1024 时的候选和实际调度参数
@@ -109,18 +113,27 @@ python3 -m deepgemm.mega.tune inspect \
   --mode wfp4a8 --buffer-layout wfp4a8_prefill --shape 6,5120,2304 \
   --experts 384 --ep 8 --capacity 1024 --tokens 256,1024
 
-# 先单独测 1024，去掉 --only-cases 可测全部容量。每次重新调优用新目录。
-out=$(mktemp -d /tmp/mega_prefill.XXXXXXXX)
+# 单独测 V4.1 EP8、CAP1024 的 INT8 回传
+mkdir -p .dev/runs
+out=$(mktemp -d .dev/runs/mega-prefill.XXXXXXXX)
 python3 op_test/mega_tune/driver.py \
   --cases op_test/mega_tune/cases/wfp4a8_prefill_cases.yml \
+  --combine-dtype int8 \
   --only-cases v41_ep8_cap1024 --output-dir "$out" --config-root "$out/configs" \
   --cache-mode cold --warmup 5 --iters 20 --repeats 5 --check-rank-imbalance
+
+# 在 64 CU 设备回放本次生成的表，检查实际加载路径及候选来源
+table="$out/configs/gfx938/wfp4a8/ipc/hipc_n32_tile256_bf8/wfp4a8_prefill/E384_EP8_TK6_H5120_IH2304_CAP1024_CU64_int8.json"
+test -f "$table" && DG_MEGA_CONFIG="$table" python3 -m deepgemm.mega.tune inspect \
+  --mode wfp4a8 --buffer-layout wfp4a8_prefill --shape 6,5120,2304 \
+  --experts 384 --ep 8 --capacity 1024 --tokens 1024 --combine-dtype int8
 ```
 
-- YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。初次调优建议分开测等容量和固定 8192 的变长输入。每个容量用不同的 case 名，同一输出目录下的 `raw_results.meta.json` 记录各 case 的容量、输入桶和已编译候选。
+- YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。每个容量用不同的 case 名。`raw_results.meta.json` 记录各 case 的容量、输入布局、回传格式、已编译候选和空 rank 检查选项。共享 CSV 的 `input_bucket` 仅标记初始化时的首选实例族。Matrix 和 MatrixOverlap 都可消费 K8 输入，在同一回传格式下共同参与选优。
+- 使用原始 FP4 编码和通道级 FP32 缩放因子，在计时前调用 `transform_weights_for_mega_moe(..., mode="wfp4a8", tile256=True)` 生成单平面 Packed8 权重。V4.2 EP8 容量达到 2048 时默认初始化选择 NG4 的通用路径。调优表只在满足 NG1 特化条件时可用。分别验证强制 NG1 的特化回放和无环境覆盖的默认执行，避免在统一调优进程外全局设置 NG1 影响自动选路。
 - Runner 固定 NG1，使用 Prefill CI 的分组 FP8 参考。先在均衡输入上逐 rank 校验有限值、余弦 ≥ 0.999 和相对 L2 ≤ 0.03。再对均衡与热点两种路由计时，分数为 0.6 × 均衡中位数 + 0.4 × 热点中位数。Graph 捕获 `runner.launch`，输入预处理在计时区间外。`--check-rank-imbalance` 在写入 OK 之前检查每个候选在含空 rank 的输入上有无 NaN 或 Inf，失败与超时的候选不参与选优。
 - Stage 2 搜索 `num_dispatch_ctas` 以及成对的 `prepull_experts`、`pull_ctas`。省略该对参数使用本档默认值，0/0 关闭预拉取。运行前清除 `W4A8_GRID`、`W4A8_NDISP`、`W4A8_WFP4A8_W8`、`W4A8_L1_PREPULL_EXPERTS` 和 `W4A8_L1_PULL_SMS` 等手动覆盖。
-- 配置按容量、拓扑与 CU 隔离。64 CU 文件名示例为 `wfp4a8_prefill/E384_EP8_TK6_H5120_IH2304_CAP1024_CU64.json`。使用实测的本地 T 作为键。未测 T、输入桶不匹配、无合法候选时走同布局 C++ 默认。Prefill 数据不生成跨布局的初始化策略。发布前另测含预处理的完整前向并核对各 rank 的派发。
+- 配置按容量、拓扑、CU 与回传格式隔离。FP8 沿用 `_CU64.json`，INT8 和 BF16 分别以 `_CU64_int8.json` 和 `_CU64_bf16.json` 结尾。只查实测的本地 T。未测 T、元数据不匹配或无合法候选时走同阶段 C++ 默认。发布前另测含预处理的完整前向并核对各 rank 的派发。
 
 ### 3. 多机调优（`torchrun` + HIP Fabric）
 
