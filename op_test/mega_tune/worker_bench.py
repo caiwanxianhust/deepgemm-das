@@ -444,10 +444,18 @@ def _check_rank_imbalance(
 
     _write_heartbeat(hb_path, dict(heartbeat, stage="rank_imbalance", start_ts=time.time()))
     n = int(inputs[0].shape[0])
-    runner.preprocess(megamoe, *inputs, sym_buf, n)
-    torch.cuda.synchronize()
-    dist.barrier()
-    runner.launch(megamoe, y[:n], packed_weights, sym_buf, clamp, tactic)
+    want_fused = (
+        tactic is not None
+        and isinstance(getattr(tactic, "launch", None), dict)
+        and int(tactic.launch.get("fused_preprocess", 0)) == 1
+    )
+    if want_fused:
+        runner.launch(megamoe, y[:n], packed_weights, sym_buf, clamp, tactic, inputs=inputs)
+    else:
+        runner.preprocess(megamoe, *inputs, sym_buf, n)
+        torch.cuda.synchronize()
+        dist.barrier()
+        runner.launch(megamoe, y[:n], packed_weights, sym_buf, clamp, tactic)
     finite = torch.isfinite(y[:n]).all().int()
     dist.all_reduce(finite, op=dist.ReduceOp.MIN)
     passed = bool(finite.item())
@@ -1256,11 +1264,26 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                 eff_T = int(x_imb.shape[0])
                 # A missing store must fail the check even when the allocator returns zeros.
                 y_imb = torch.full((eff_T, H), float("nan"), device="cuda", dtype=torch.bfloat16)
-                runner.preprocess(megamoe, x_imb, idx_imb, wt_imb, sym_buf, eff_T)
-                torch.cuda.synchronize()
-                dist.barrier()
                 win_tactic = dispatcher.make_tactic(win_kid, json.loads(win_ljson) if win_ljson else {}, source="tune")
-                runner.launch(megamoe, y_imb, packed_weights, sym_buf, clamp, win_tactic)
+                win_fused = (
+                    isinstance(getattr(win_tactic, "launch", None), dict)
+                    and int(win_tactic.launch.get("fused_preprocess", 0)) == 1
+                )
+                if win_fused:
+                    runner.launch(
+                        megamoe,
+                        y_imb,
+                        packed_weights,
+                        sym_buf,
+                        clamp,
+                        win_tactic,
+                        inputs=(x_imb, idx_imb, wt_imb),
+                    )
+                else:
+                    runner.preprocess(megamoe, x_imb, idx_imb, wt_imb, sym_buf, eff_T)
+                    torch.cuda.synchronize()
+                    dist.barrier()
+                    runner.launch(megamoe, y_imb, packed_weights, sym_buf, clamp, win_tactic)
                 torch.cuda.synchronize()
                 dist.barrier()
                 _check_imbalance_output(y_imb, T, win_kid)
