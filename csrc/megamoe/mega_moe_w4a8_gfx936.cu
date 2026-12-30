@@ -196,6 +196,8 @@ static pybind11::dict w4a8_gfx936_init_local_work(
     hdr.slot_my_c[1]    = reinterpret_cast<const uint8_t*>(slot1_my_c_ptr);
     hdr.peers_mb        = reinterpret_cast<HangFixMailbox* const*>(peers_mb_ptrs.data_ptr());
     hdr.my_mb           = reinterpret_cast<HangFixMailbox*>(my_mb_ptr);
+    hdr.l1_tok_sfrsum   = reinterpret_cast<uint64_t*>(base + l_off.off_l1_tok_sfrsum);
+    hdr.qs_sfrsum       = reinterpret_cast<uint64_t*>(base + l_off.off_qs_sfrsum);
     gfx936_hip_check(hipMemcpy(base, &hdr, sizeof(hdr), hipMemcpyHostToDevice));
 
     auto dev = local_buf.device();

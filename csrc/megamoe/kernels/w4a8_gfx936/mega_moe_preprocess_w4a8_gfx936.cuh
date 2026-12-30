@@ -22,8 +22,8 @@ __device__ __forceinline__ float prep_bf16_to_f32(uint16_t x) {
     return __uint_as_float(static_cast<uint32_t>(x) << 16);
 }
 
-__device__ __forceinline__ uint32_t prep_pack4_i8(
-    float a, float b, float c, float d, float inv, uint32_t s_p0, uint32_t s_p1)
+__device__ __forceinline__ uint32_t prep_pack4_i8_sum(
+    float a, float b, float c, float d, float inv, uint32_t s_p0, uint32_t s_p1, int32_t& rsum)
 {
     float2 p0 = gfx936_pk_mul_f32({a, b}, {inv, inv});
     float2 p1 = gfx936_pk_mul_f32({c, d}, {inv, inv});
@@ -38,6 +38,7 @@ __device__ __forceinline__ uint32_t prep_pack4_i8(
         "v_perm_b32 %2, %1, %0, %8\n"
         : "=&v"(lo), "=&v"(hi), "=&v"(out)
         : "v"(i0), "v"(i1), "v"(i2), "v"(i3), "s"(s_p0), "s"(s_p1));
+    rsum = __builtin_amdgcn_sdot4(static_cast<int>(out), 0x01010101, rsum, false);
     return out;
 }
 
@@ -99,17 +100,18 @@ void w4a8_gfx936_preprocess_wave_kernel(
     constexpr bool kHasHalf   = ((kH % 1024) == 512);
     static_assert(kH % 512 == 0 && kFullChunks >= 1, "kH must be multiple of 512");
 
-    const int wave = static_cast<int>(threadIdx.x >> 6);
+    const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x >> 6));
     const int lane = static_cast<int>(threadIdx.x & 63);
     const int row  = static_cast<int>(blockIdx.x) * 4 + wave;
     if (row >= rows) return;
 
     const uint32_t slot = static_cast<uint32_t>((loc->device_epoch - 1ull) & 1ull);
-    uint8_t* slot_base = loc->slot_my_u[slot];
-    int8_t*  out_i8    = reinterpret_cast<int8_t*>(slot_base + u_off.off_in_i8);
-    float*   out_sf    = reinterpret_cast<float*>(slot_base + u_off.off_in_sf);
-    int64_t* out_idx   = reinterpret_cast<int64_t*>(slot_base + u_off.off_in_topk_idx);
-    float*   out_w     = reinterpret_cast<float*>(slot_base + u_off.off_in_topk_w);
+    uint8_t*  slot_base  = loc->slot_my_u[slot];
+    int8_t*   out_i8     = reinterpret_cast<int8_t*>(slot_base + u_off.off_in_i8);
+    float*    out_sf     = reinterpret_cast<float*>(slot_base + u_off.off_in_sf);
+    uint64_t* out_sfrsum = reinterpret_cast<uint64_t*>(slot_base + u_off.off_in_sfrsum);
+    int64_t*  out_idx    = reinterpret_cast<int64_t*>(slot_base + u_off.off_in_topk_idx);
+    float*    out_w      = reinterpret_cast<float*>(slot_base + u_off.off_in_topk_w);
 
     if (lane < topk) {
         const int64_t roff = int64_t(row) * topk + lane;
@@ -138,15 +140,14 @@ void w4a8_gfx936_preprocess_wave_kernel(
     const uint16_t* xrow = x_bf16 + int64_t(row) * kH;
     intx4 xb[kFullChunks * 2];
     intx4 xh;
-    float amax = 0.0f;
+    const uint32_t mask7f = __builtin_amdgcn_readfirstlane(0x7fff7fffu);
+    uint32_t max_pk = 0u;
 
     auto upd_amax_i4 = [&](const intx4& v) {
         #pragma unroll
         for (int d = 0; d < 4; ++d) {
-            const uint32_t u = static_cast<uint32_t>(v[d]);
-            const float f0 = fabsf(__uint_as_float((u & 0xffffu) << 16));
-            const float f1 = fabsf(__uint_as_float(u & 0xffff0000u));
-            amax = fmaxf(amax, fmaxf(f0, f1));
+            const uint32_t m = static_cast<uint32_t>(v[d]) & mask7f;
+            asm volatile("v_pk_max_u16 %0, %0, %1\n" : "+v"(max_pk) : "v"(m));
         }
     };
 
@@ -165,30 +166,33 @@ void w4a8_gfx936_preprocess_wave_kernel(
 
     #pragma unroll
     for (int off = 32; off >= 1; off >>= 1) {
-        amax = fmaxf(amax, __shfl_xor(amax, off));
+        const uint32_t other = __shfl_xor(max_pk, off);
+        asm volatile("v_pk_max_u16 %0, %0, %1\n" : "+v"(max_pk) : "v"(other));
     }
+    const float amax = __uint_as_float(max(max_pk & 0xffffu, max_pk >> 16) << 16);
 
     const float sc  = fmaxf(amax, 1.0e-4f) * (1.0f / 127.0f);
-    const float inv = 1.0f / sc;
-    if (lane == 0) out_sf[row] = sc;
+    const float inv = __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(__float_as_uint(1.0f / sc))));
+    const uint32_t sc_u32_s = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(__float_as_uint(sc)));
 
-    const uint32_t s_p0 = __builtin_amdgcn_readfirstlane(0x0c0c0400u);
-    const uint32_t s_p1 = __builtin_amdgcn_readfirstlane(0x05040100u);
+    const uint32_t s_p0 = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(0x0c0c0400u));
+    const uint32_t s_p1 = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(0x05040100u));
     int8_t* dst_row = out_i8 + int64_t(row) * kH;
+    int32_t rsum = 0;
 
     auto pack8 = [&](const intx4& v) -> uint64_t {
         const uint32_t u0 = static_cast<uint32_t>(v[0]);
         const uint32_t u1 = static_cast<uint32_t>(v[1]);
         const uint32_t u2 = static_cast<uint32_t>(v[2]);
         const uint32_t u3 = static_cast<uint32_t>(v[3]);
-        const uint32_t lo = prep_pack4_i8(
+        const uint32_t lo = prep_pack4_i8_sum(
             __uint_as_float((u0 & 0xffffu) << 16), __uint_as_float(u0 & 0xffff0000u),
             __uint_as_float((u1 & 0xffffu) << 16), __uint_as_float(u1 & 0xffff0000u),
-            inv, s_p0, s_p1);
-        const uint32_t hi = prep_pack4_i8(
+            inv, s_p0, s_p1, rsum);
+        const uint32_t hi = prep_pack4_i8_sum(
             __uint_as_float((u2 & 0xffffu) << 16), __uint_as_float(u2 & 0xffff0000u),
             __uint_as_float((u3 & 0xffffu) << 16), __uint_as_float(u3 & 0xffff0000u),
-            inv, s_p0, s_p1);
+            inv, s_p0, s_p1, rsum);
         return uint64_t(lo) | (uint64_t(hi) << 32);
     };
 
@@ -208,6 +212,14 @@ void w4a8_gfx936_preprocess_wave_kernel(
         const uint64_t q8 = pack8(xh);
         const uint64_t dst_a = reinterpret_cast<uint64_t>(dst_row + kFullChunks * 1024 + lane * 8);
         asm volatile("global_store_dwordx2 %0, %1, off glc slc\n" :: "v"(dst_a), "v"(q8) : "memory");
+    }
+    #pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+        rsum += __shfl_xor(rsum, off);
+    }
+    if (lane == 0) {
+        out_sfrsum[row] = uint64_t(sc_u32_s) | (uint64_t(uint32_t(rsum)) << 32);
+        out_sf[row]     = __uint_as_float(sc_u32_s);
     }
 }
 

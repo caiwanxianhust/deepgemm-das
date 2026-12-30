@@ -12,6 +12,7 @@
 // Supports dynamic topologies (EP=1..32, epr<=128, E<=1024, topk<=32,
 // T_max<=131072) and combine_dtype modes (int8, fp8, bf16).
 
+#include <cstddef>
 #include <cstdint>
 #include <hip/hip_runtime.h>
 
@@ -75,10 +76,11 @@ struct UncachedIpcOffsets {
     uint64_t off_recv_src_off;  // uint32_t[num_ranks * epr]
     uint64_t off_recv_cnt;      // uint32_t[num_ranks * epr]
     uint64_t off_send_packed;   // uint32_t[T_max * topk]
-    uint64_t off_in_sf;         // float[T_max]
+    uint64_t off_in_sf;         // float[T_max] (plain fp32 mirror for SymmBuffer.x_sf)
     uint64_t off_in_i8;         // int8_t[T_max * H]
     uint64_t off_in_topk_idx;   // int64_t[T_max * topk]
     uint64_t off_in_topk_w;     // float[T_max * topk]
+    uint64_t off_in_sfrsum;     // uint64_t[T_max]: lo32=float sf, hi32=int32_t row_sum_A
     uint64_t total_bytes;
 
     __host__ __device__ static inline UncachedIpcOffsets compute(
@@ -103,13 +105,14 @@ struct UncachedIpcOffsets {
         cur = align256_u64(cur + uint64_t(t_max) * topk * sizeof(int64_t));
         o.off_in_topk_w = cur;
         cur = align256_u64(cur + uint64_t(t_max) * topk * sizeof(float));
+        o.off_in_sfrsum = cur;
+        cur = align256_u64(cur + uint64_t(t_max) * sizeof(uint64_t));
         o.total_bytes = cur;
         return o;
     }
 };
 
 // Combine payload format selected by the frontend `combine_dtype` argument.
-// Matches w4a8_mls: 0=int8, 1=fp8 (OCP E4M3FN), 2=bf16 (direct).
 enum class CombineDtype : int {
     Int8 = 0,
     Fp8  = 1,
@@ -176,7 +179,12 @@ struct alignas(256) LocalWorkHeader {
     const uint8_t*         slot_my_c[2];
     HangFixMailbox* const* peers_mb;
     HangFixMailbox*        my_mb;
+    uint64_t*              l1_tok_sfrsum; // [max_pool]: lo32=float sf, hi32=int32_t rsum_A
+    uint64_t*              qs_sfrsum;     // [max_pool]: lo32=float qs, hi32=int32_t rsum_Q
 };
+
+static_assert(sizeof(LocalWorkHeader) == 15360,
+              "LocalWorkHeader tail pointers must preserve 15360 B aligned header size");
 
 struct LocalWorkOffsets {
     uint64_t off_blk_arrived;
@@ -189,6 +197,8 @@ struct LocalWorkOffsets {
     uint64_t off_qs_grp;
     uint64_t off_qs_chwise;
     uint64_t off_local_comb_sc;
+    uint64_t off_l1_tok_sfrsum;
+    uint64_t off_qs_sfrsum;
     uint64_t total_bytes;
     uint32_t max_pool;
     uint32_t max_blks;
@@ -223,6 +233,10 @@ struct LocalWorkOffsets {
         cur = align256_u64(cur + uint64_t(o.max_pool) * sizeof(float));
         o.off_local_comb_sc = cur;
         cur = align256_u64(cur + uint64_t(o.max_pool) * n_blk_l2 * sizeof(float));
+        o.off_l1_tok_sfrsum = cur;
+        cur = align256_u64(cur + uint64_t(o.max_pool) * sizeof(uint64_t));
+        o.off_qs_sfrsum = cur;
+        cur = align256_u64(cur + uint64_t(o.max_pool) * sizeof(uint64_t));
         o.total_bytes = cur;
         return o;
     }
