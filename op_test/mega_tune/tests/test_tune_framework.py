@@ -446,6 +446,7 @@ class TestTuneFramework(unittest.TestCase):
         self.assertEqual([c["capacity"] for c in cfg["cases"]], caps)
         with tempfile.TemporaryDirectory() as td, patch("driver.subprocess.Popen") as spawn, patch("builtins.print"):
             spawn.return_value.poll.return_value = 0
+            spawn.return_value.returncode = 0
             for case in cfg["cases"]:
                 driver._run_case_with_watchdog(case, cfg, Path(td) / "raw.csv", Path(td) / "heartbeat.json", args)
                 with patch.object(sys, "argv", spawn.call_args.args[0][1:]):
