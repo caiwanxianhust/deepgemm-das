@@ -950,6 +950,12 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             for flags in (mega_cxx, mega_nvcc):
                 flags.append(f'-D{name}={value}')
             print(f'[setup] {name}={value}')
+    mega_dir = os.path.join('csrc', 'megamoe')
+    mega_sources = [
+        os.path.join(mega_dir, 'mega_moe.cu'),
+        os.path.join(mega_dir, 'core', 'mega_moe_registry.cpp'),
+    ]
+    source_archs = {}
     for mode, enabled in (
         ('w4a8', build_w4a8),
         ('w4a8_mls', build_w4a8_mls),
