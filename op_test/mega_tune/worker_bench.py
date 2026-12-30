@@ -1062,6 +1062,8 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                         }
                         if T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS:
                             stage1_defaults["fused_preprocess"] = 0
+                        if T >= 16:
+                            stage1_defaults["enable_ragg"] = 1 if T >= 32 else 0
                     else:
                         stage1_defaults = {
                             "num_dispatch_ctas": hw_attrs[kid]["resolved_ndisp"],

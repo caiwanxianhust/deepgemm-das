@@ -1339,7 +1339,10 @@ class TestTuneFramework(unittest.TestCase):
             for launch, expected_ok in (
                 ({}, True),
                 ({"split_k_threshold": 0, "fused_preprocess": 1}, True),
-                ({"split_k_threshold": -1, "fused_preprocess": 0}, True),
+                ({"split_k_threshold": -1, "fused_preprocess": 0, "enable_ragg": 1}, True),
+                ({"enable_ragg": 0}, True),
+                ({"enable_ragg": -1}, True),
+                ({"enable_ragg": 2}, False),
                 ({"fused_preprocess": 2}, False),
                 ({"fused_preprocess": -2}, False),
                 ({"num_dispatch_ctas": 4}, False),

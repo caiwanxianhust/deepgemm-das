@@ -463,6 +463,9 @@ LaunchConfig build_launch_config_from_dict(const std::string& quant_mode,
         if (rt_dict.contains("fused_preprocess")) {
             extra.fused_preprocess = pybind11::cast<int32_t>(rt_dict["fused_preprocess"]);
         }
+        if (rt_dict.contains("enable_ragg")) {
+            extra.enable_ragg = pybind11::cast<int32_t>(rt_dict["enable_ragg"]);
+        }
         cfg.extra = extra;
     } else {
         cfg.extra = NoExtraLaunch{};
@@ -508,6 +511,9 @@ pybind11::dict launch_config_to_dict(const LaunchConfig& cfg) {
         }
         if (wfp->fused_preprocess >= 0) {
             d["fused_preprocess"] = wfp->fused_preprocess;
+        }
+        if (wfp->enable_ragg >= 0) {
+            d["enable_ragg"] = wfp->enable_ragg;
         }
     }
     return d;

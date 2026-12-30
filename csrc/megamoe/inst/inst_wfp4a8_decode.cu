@@ -129,6 +129,21 @@ struct Wfp4a8DecodeWrapper {
             axis.candidates.push_back(cfg);
             axes.push_back(std::move(axis));
         }
+        constexpr bool kTileSupportsRagg = (Tile::kBM >= 64u);
+        if constexpr (kTileSupportsRagg) {
+            if (num_tokens >= 16) {
+                LaunchAxis axis;
+                axis.axis_name = "enable_ragg";
+                for (int32_t v : {0, 1}) {
+                    LaunchConfig cfg;
+                    Wfp4a8DecodeExtraLaunch extra;
+                    extra.enable_ragg = v;
+                    cfg.extra = extra;
+                    axis.candidates.push_back(cfg);
+                }
+                axes.push_back(std::move(axis));
+            }
+        }
         return axes;
     }
 
@@ -186,6 +201,7 @@ struct Wfp4a8DecodeWrapper {
             if (wfp->overlap_threshold != 0 || wfp->pull_blocks != 0) return false;
             if (wfp->split_k_threshold < -1) return false;
             if (wfp->fused_preprocess < -1 || wfp->fused_preprocess > 1) return false;
+            if (wfp->enable_ragg < -1 || wfp->enable_ragg > 1) return false;
         }
         return rt.num_dispatch_ctas == 0;
     }
@@ -201,10 +217,14 @@ struct Wfp4a8DecodeWrapper {
             : num_cus * static_cast<int>(Tile::kCTAsPerCU);
         int split_k_thresh = 0;
         int fused_pre = -1;
+        int enable_ragg = -1;
         if (const auto* wfp = std::get_if<Wfp4a8DecodeExtraLaunch>(&rt.extra)) {
             split_k_thresh = wfp->split_k_threshold;
             fused_pre = wfp->fused_preprocess;
+            enable_ragg = wfp->enable_ragg;
         }
+        constexpr bool kTileSupportsRagg = (Tile::kBM >= 64u);
+        const int kernel_ctrl = kTileSupportsRagg ? enable_ragg : split_k_thresh;
         const bool use_fused = (fused_pre != 0) && (args.x_bf16 != nullptr);
         launch_with_residency_check(
             kernel_ptr(),
@@ -233,7 +253,7 @@ struct Wfp4a8DecodeWrapper {
             use_fused ? args.topk_weights : nullptr,
             args.topk_idx_i64,
             args.topk_weights_bf16,
-            split_k_thresh,
+            kernel_ctrl,
             args.num_topk,
             args.hidden,
             args.intermediate_hidden);

@@ -27,6 +27,7 @@ namespace deep_gemm::mega::wfp4a8_decode {
 static constexpr int kDecodeMaxTokens = 512;
 static constexpr uint32_t kPushMaxExpertsPerRank = 128u;
 static constexpr uint32_t kMaxSplitL1Tiles = 256u;
+static constexpr uint32_t kMaxAggExperts = 1024u;
 // Max FP32 partial bytes per BM=16 L1 tile (16 rows * 512 cols * 4 B = 32 KiB).
 static constexpr uint64_t kSplitL1TileFloats = 16u * 512u;
 static constexpr uint64_t kSplitL1BufBytes =
@@ -79,7 +80,8 @@ uint64_t get_compact_sync_bytes(
         get_compact_max_groups(num_ranks, num_experts, num_max_tokens_per_rank, num_topk);
     // l1_done_cnt[max_groups] + l2_group_ready[max_groups] + epoch_scratch[16]
     // + l1_split_cnt[kMaxSplitL1Tiles] + l1_split_ready[kMaxSplitL1Tiles]
-    const uint64_t words = 2u * max_groups + 16u + 2u * kMaxSplitL1Tiles;
+    // + agg_cnt[kMaxAggExperts] + agg_base[kMaxAggExperts]
+    const uint64_t words = 2u * max_groups + 16u + 2u * kMaxSplitL1Tiles + 2u * kMaxAggExperts;
     return hcu::align_u64(words * sizeof(uint32_t), 128u);
 }
 
