@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 # V4.1 EP8, automatic BM64 prefill, NG1, raw channelwise weight scales.
 # Keep exact-size runs and the long-lived 8192 buffer in distinct contracts.
 quant_mode: wfp4a8

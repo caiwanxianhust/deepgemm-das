@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: MIT
+
 # Unified WFP4A8 MegaMoE AutoTune cases (Decode + Prefill in one run).
 # Full token sweep: 1..15 and powers of 2 from 16 to 8192.
 # buffer_layout: auto automatically expands each case into:
