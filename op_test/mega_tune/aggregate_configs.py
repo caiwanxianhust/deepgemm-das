@@ -570,27 +570,28 @@ def aggregate_csv(
     # Preserve every attempted bucket (even if all candidates failed) so runtime emits explicit cpp_fallback.
     skipped_bad_rows = 0
     for row_idx, r in enumerate(rows_all, start=2):
-        if r.get("expected_tokens_per_expert"):
-            try:
-                gk = _row_gkey(r)
-                epe_val = float(r["expected_tokens_per_expert"])
-            except (KeyError, ValueError, TypeError) as exc:
-                if not skip_bad_rows:
-                    raise
-                skipped_bad_rows += 1
-                warnings.warn(
-                    f"[aggregate_configs] Skipping malformed CSV row {row_idx} in {csv_path}: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-                continue
-            grouped[gk].setdefault(epe_val, [])
-            if r["buffer_layout"] == "wfp4a8_prefill":
-                latest_prefill[gk, epe_val, r["kernel_id"], r["launch_json"]] = r
-            elif r.get("status") == "OK" and r.get("score_ms"):
-                rows_ok.append(r)
-            if r.get("tokens"):
-                bucket_tokens_by_group[gk].setdefault(epe_val, int(r["tokens"]))
+        try:
+            if not r.get("expected_tokens_per_expert"):
+                raise ValueError("missing required field 'expected_tokens_per_expert'")
+            gk = _row_gkey(r)
+            epe_val = float(r["expected_tokens_per_expert"])
+        except (KeyError, ValueError, TypeError) as exc:
+            if not skip_bad_rows:
+                raise
+            skipped_bad_rows += 1
+            warnings.warn(
+                f"[aggregate_configs] Skipping malformed CSV row {row_idx} in {csv_path}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            continue
+        grouped[gk].setdefault(epe_val, [])
+        if r["buffer_layout"] == "wfp4a8_prefill":
+            latest_prefill[gk, epe_val, r["kernel_id"], r["launch_json"]] = r
+        elif r.get("status") == "OK" and r.get("score_ms"):
+            rows_ok.append(r)
+        if r.get("tokens"):
+            bucket_tokens_by_group[gk].setdefault(epe_val, int(r["tokens"]))
     rows_ok.extend(r for r in latest_prefill.values() if r.get("status") == "OK" and r.get("score_ms"))
     if not rows_ok:
         raise ValueError(f"No valid OK rows found in {csv_path}")

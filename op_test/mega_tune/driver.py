@@ -108,7 +108,10 @@ def _sample_gpu_util(target_ids: List[int]) -> Dict[int, float]:
     return util
 
 
-def _sample_gpu_state(target_ids: List[int]) -> Tuple[Dict[int, float], Dict[int, float]]:
+def _sample_gpu_state(
+    target_ids: List[int],
+    require_vram: bool = False,
+) -> Tuple[Dict[int, float], Dict[int, float]]:
     errors = []
     for tool, default, flags in (
         ("rocm-smi", "/opt/dtk/bin/rocm-smi", ["--showuse", "--showmeminfo", "vram"]),
@@ -119,9 +122,16 @@ def _sample_gpu_state(target_ids: List[int]) -> Tuple[Dict[int, float], Dict[int
             out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=10)
             values = _parse_gpu_util(out)
             missing = sorted(set(target_ids) - values.keys())
-            if not missing:
-                return values, _parse_gpu_vram_mib(out)
-            errors.append(f"{tool}: no utilization for {missing}")
+            if missing:
+                errors.append(f"{tool}: no utilization for {missing}")
+                continue
+            vram = _parse_gpu_vram_mib(out)
+            if require_vram:
+                missing_vram = sorted(set(target_ids) - vram.keys())
+                if missing_vram:
+                    errors.append(f"{tool}: no VRAM reading for {missing_vram}")
+                    continue
+            return values, vram
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             errors.append(f"{tool}: {exc}")
     raise RuntimeError("Cannot verify GPU idle state. Check SMI tools or explicitly pass "
@@ -139,16 +149,17 @@ def _check_gpus_idle(
     if not all(i.strip().isdigit() for i in ids) or len(set(map(int, ids))) != num_ranks:
         raise RuntimeError(f"Expected {num_ranks} distinct device IDs in HIP_VISIBLE_DEVICES={vis!r}")
     target_ids = list(map(int, ids))
+    require_vram = max_vram_mib > 0
     deadline = time.monotonic() + 600.0
     while True:
-        s1, v1 = _sample_gpu_state(target_ids)
+        s1, v1 = _sample_gpu_state(target_ids, require_vram=require_vram)
         time.sleep(2.0)
-        s2, v2 = _sample_gpu_state(target_ids)
+        s2, v2 = _sample_gpu_state(target_ids, require_vram=require_vram)
         busy = [(i, max(s1[i], s2[i])) for i in target_ids if max(s1[i], s2[i]) > max_util]
         busy_vram = [
-            (i, round(max(v1.get(i, 0.0), v2.get(i, 0.0)), 1))
+            (i, round(max(v1[i], v2[i]), 1))
             for i in target_ids
-            if max_vram_mib > 0 and max(v1.get(i, 0.0), v2.get(i, 0.0)) > max_vram_mib
+            if require_vram and max(v1[i], v2[i]) > max_vram_mib
         ]
         if not busy and not busy_vram:
             return

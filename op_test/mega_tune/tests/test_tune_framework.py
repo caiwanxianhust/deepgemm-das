@@ -753,13 +753,13 @@ class TestTuneFramework(unittest.TestCase):
             idle = table.replace("6.5%", "0.0%")
             run.side_effect = [lines, idle]
             with self.assertRaisesRegex(RuntimeError, "not idle"):
-                driver._check_gpus_idle(2, False)
+                driver._check_gpus_idle(2, False, max_vram_mib=0.0)
             run.side_effect = [lines, idle, idle, idle]
-            driver._check_gpus_idle(2, True)
+            driver._check_gpus_idle(2, True, max_vram_mib=0.0)
             for failure in (FileNotFoundError(), "HCU[1] : HCU use (%): 0", "unreadable"):
                 run.side_effect = [idle, failure, failure]
                 with self.assertRaisesRegex(RuntimeError, "skip-idle-check"):
-                    driver._check_gpus_idle(2, False)
+                    driver._check_gpus_idle(2, False, max_vram_mib=0.0)
             with self.assertRaisesRegex(RuntimeError, "distinct"):
                 driver._check_gpus_idle(3, False)
 
@@ -1242,6 +1242,12 @@ class TestTuneFramework(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "vram > 2048 MiB"):
                 tune_driver._check_gpus_idle(1, False, max_vram_mib=2048.0)
             tune_driver._check_gpus_idle(1, False, max_vram_mib=0.0)
+        # Missing VRAM reading must fail closed when max_vram_mib > 0
+        with patch.dict(os.environ, HIP_VISIBLE_DEVICES="0"), patch.object(tune_driver.time, "sleep"), \
+                patch.object(tune_driver.subprocess, "check_output", return_value="HCU[0] : HCU use (%): 0.0\n"):
+            with self.assertRaisesRegex(RuntimeError, "no VRAM reading"):
+                tune_driver._check_gpus_idle(1, False, max_vram_mib=2048.0)
+            tune_driver._check_gpus_idle(1, False, max_vram_mib=0.0)
 
         # 4) Watchdog handles TimeoutExpired on proc.wait after SIGKILL cleanly
         with tempfile.TemporaryDirectory() as td, patch.object(tune_driver.os, "killpg"), \
@@ -1294,6 +1300,12 @@ class TestTuneFramework(unittest.TestCase):
                               capacity=100, input_bucket=512, return_format="fp8", l1_ngroup=1),
                     bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
                 ),
+                # Missing required expected_tokens_per_expert field
+                dict(
+                    _make_row(256, _prefill_id(512), 0.50, buffer_layout=WFP4A8_PREFILL,
+                              capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    expected_tokens_per_expert="",
+                ),
             ]
             _write_csv(csv_path, rows)
             with self.assertRaises(ValueError):
@@ -1310,7 +1322,7 @@ class TestTuneFramework(unittest.TestCase):
             self.assertTrue(any("Skipping malformed CSV row" in str(w.message) for w in caught))
             rep_text = rep_path.read_text(encoding="utf-8")
             self.assertIn("NOISY cv=0.12", rep_text)
-            self.assertIn("skipped 1 malformed CSV row", rep_text)
+            self.assertIn("skipped 2 malformed CSV row", rep_text)
 
         # 6) Python _launch_is_supported <-> C++ build_mega_moe_launch_config parity for WFP4A8 Decode
         if hasattr(_C, "build_mega_moe_launch_config"):
