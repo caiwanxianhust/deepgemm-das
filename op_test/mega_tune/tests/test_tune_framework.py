@@ -897,7 +897,7 @@ class TestTuneFramework(unittest.TestCase):
         from deepgemm.mega import fp8_mega_moe, wfp4a8_mega_moe
         from deepgemm.mega.tune import MoeTactic
 
-        buf = Mock(mode="wfp4a8", wfp4a8_decode=False)
+        buf = Mock(mode="wfp4a8", wfp4a8_decode=False, dispatcher=None)
         args = (None, (None, 1), (None, 1), buf)
         for launch, kwargs in ((wfp4a8_mega_moe, {}), (fp8_mega_moe, {"mode": "wfp4a8"})):
             with patch.object(_C, "wfp4a8_mega_moe") as native:

@@ -2177,7 +2177,12 @@ def _wfp4a8_mega_moe(
     # the input order actually written by preprocess even on a C++ fallback.
     input_bucket = sym_buffer._wfp4a8_input if not is_decode else 0
     can_dispatch = is_decode or (
-        input_bucket != 0 and fast_math and l1_weights.dim() in (5, 8) and l2_weights.dim() in (5, 8)
+        input_bucket != 0
+        and fast_math
+        and l1_weights is not None
+        and l2_weights is not None
+        and l1_weights.dim() in (5, 8)
+        and l2_weights.dim() in (5, 8)
     )
     if can_dispatch:
         verify_weight_layout(l1_weights, WFP4A8_DECODE_WEIGHT_LAYOUT, "l1_weights")
