@@ -67,6 +67,8 @@ from worker_bench import (
     _normalize_launch,
     _prefill_context,
     assert_no_tactic_env_overrides,
+    _include_preprocess,
+    _time_candidate_hip_graph,
     _load_resume_state,
     _prune_by_spill_bytes,
     _select_log_anchor_indices,
@@ -403,7 +405,8 @@ class TestTuneFramework(unittest.TestCase):
                 disp = _prefill_dispatcher(root, cap, bucket)
                 self.assertEqual(disp.select(256).kernel_id, _prefill_id(bucket))
                 self.assertEqual(disp.select(256).launch, launch)
-                for t in (0, 255, 257):
+                self.assertEqual(disp.select(255, tokens_all_ranks=1).launch, launch)
+                for t in (0, 257):
                     self.assertEqual(disp.select(t, tokens_all_ranks=256 * EP).kernel_handle, -1)
             self.assertEqual(_prefill_dispatcher(root, 2048, 1024).select(256).kernel_handle, -1)
             self.assertEqual(_prefill_dispatcher(root, 1024, 512).select(256).kernel_handle, -1)
@@ -436,6 +439,34 @@ class TestTuneFramework(unittest.TestCase):
             _write_csv(csv_path, rows + [dict(rows[-1], input_bucket=512)])
             with self.assertRaisesRegex(ValueError, "Conflicting input buckets"):
                 aggregate_csv(csv_path, root)
+
+    def test_prefill_upper_bucket(self):
+        ctx = dict(num_cus=64, capacity=8192, input_bucket=8192, buffer_layout=WFP4A8_PREFILL,
+                   return_format="fp8", l1_ngroup=1)
+        rows = []
+        for t, ndisp in ((3584, 8), (4096, 12), (6144, 16)):
+            rows.append(_make_row(t, "__cpp_heuristic__", 1., **ctx))
+            rows.append(_make_row(t, _prefill_id(8192), .9,
+                                  launch_json=json.dumps(dict(num_dispatch_ctas=ndisp)), **ctx))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "raw.csv"
+            _write_csv(path, rows)
+            table, = aggregate_csv(path, root)
+            disp = _prefill_dispatcher(root, 8192, 8192)
+            for t, ndisp in ((3500, 8), (3584, 8), (3721, 12), (4096, 12), (4103, 16)):
+                self.assertEqual(disp.select(t, tokens_all_ranks=8192 * EP).launch["num_dispatch_ctas"], ndisp)
+            for t in (0, 7168):
+                self.assertEqual(disp.select(t).kernel_handle, -1)
+
+            # A bad or explicitly disabled bucket must not inherit the next launch.
+            doc = json.loads(table.read_text())
+            for entry in ({"kernel_id": "missing"}, {"mode": "cpp_fallback"}):
+                doc["buckets"]["4096"] = entry
+                table.write_text(json.dumps(doc))
+                disp = _prefill_dispatcher(root, 8192, 8192)
+                self.assertEqual(disp.select(3721).kernel_handle, -1)
+                self.assertEqual(disp.select(4103).launch["num_dispatch_ctas"], 16)
 
     def test_prefill_format_and_variant_isolation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -499,8 +530,11 @@ class TestTuneFramework(unittest.TestCase):
         cfg = driver._load_cases_file(cases)
         with patch.object(sys, "argv", ["driver.py", "--cases", str(cases)]):
             args = driver.parse_args()
-        caps = {c["capacity"] for c in cfg["cases"]}
-        self.assertTrue({256, 512, 1024, 2048, 4096, 8192, 6144, 20480}.issubset(caps))
+        points = {c["capacity"]: c["tokens"] for c in cfg["cases"] if c["name"].startswith("v41_ep8_")}
+        for cap in (256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 20480):
+            self.assertEqual(max(points[cap]), cap)
+        self.assertEqual(points[8192], [t for t in points[14336] if t <= 8192])
+        self.assertTrue({1500, 3584, 4608, 11264, 13312}.issubset(points[14336]))
         with tempfile.TemporaryDirectory() as td, patch("driver.subprocess.Popen") as spawn, patch("builtins.print"):
             spawn.return_value.poll.return_value = 0
             spawn.return_value.returncode = 0
@@ -516,6 +550,28 @@ class TestTuneFramework(unittest.TestCase):
                                   worker.intermediate_hidden),
                                  (case["num_experts"], case["num_ranks"], case["num_topk"],
                                   case["hidden"], case["intermediate_hidden"]))
+
+    def test_prefill_timing(self):
+        for t in (64, 256, 3500, 14336):
+            self.assertTrue(_include_preprocess("wfp4a8", WFP4A8_PREFILL, t))
+            self.assertEqual(_include_preprocess("wfp4a8", "decode_phased", t), t <= 64)
+            self.assertFalse(_include_preprocess("w4a8", "decode_phased", t))
+        with self.assertRaisesRegex(ValueError, "input tensors"):
+            _time_candidate_hip_graph(None, None, None, None, None, 0, 1, 10., "warm", None,
+                                      include_preprocess=True)
+
+    def test_prefill_rejects_old_scores(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "raw.csv"
+            ctx = dict(buffer_layout=WFP4A8_PREFILL)
+            row = _make_row(256, "__cpp_heuristic__", 1., **ctx)
+            for flag in ("", "0"):
+                _write_csv(path, [dict(row, includes_preprocess=flag)])
+                for resume in (False, True):
+                    with self.assertRaisesRegex(RuntimeError, "preprocessing"):
+                        _validate_or_write_run_meta(path, ctx, resume, True, 0)
+            _write_csv(path, [dict(row, includes_preprocess=1), dict(row, buffer_layout="decode_phased")])
+            _validate_or_write_run_meta(path, ctx, True, True, 0)
 
     def test_prefill_resume_and_timeout(self):
         from driver import _append_hang_row

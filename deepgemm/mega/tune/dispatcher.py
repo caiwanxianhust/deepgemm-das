@@ -552,9 +552,15 @@ class MegaMoeDispatcher:
 
         for _source, _path_str, empty_policy, keys, bucket_map in self._tables:
             if self._is_prefill:
-                # Only measured local T values are valid for this capacity.
-                sel_key = num_tokens
-                tactic = bucket_map.get(sel_key)
+                # Reuse the next measured launch in this capacity, without padding T.
+                # Empty ranks and inputs above the last bucket keep the native default.
+                if num_tokens <= 0:
+                    continue
+                idx = bisect_left(keys, num_tokens)
+                if idx == len(keys):
+                    continue
+                sel_key = keys[idx]
+                tactic = bucket_map[sel_key]
             else:
                 expected = self.compute_expected(num_tokens, tokens_all_ranks, empty_policy)
                 idx = bisect_left(keys, expected - 1e-5)

@@ -296,19 +296,20 @@ def _validate_or_write_run_meta(
         # --force-resume can waive provenance checks, but changing the CSV
         # column layout mid-file would silently lose the Prefill context.
         with csv_path.open("r", encoding="utf-8", newline="") as f:
-            existing_header = next(csv.reader(f), None)
+            rows = csv.DictReader(f)
+            existing_header = rows.fieldnames
+            if run_meta.get("buffer_layout") == WFP4A8_PREFILL:
+                # Even --force-resume must not mix launch-only and full-forward scores.
+                if existing_header != CSV_FIELDS:
+                    raise RuntimeError(f"Incompatible Prefill CSV header in {csv_path}. Use a new output file.")
+                if any(row["buffer_layout"] == WFP4A8_PREFILL and row["status"] == "OK"
+                       and row["includes_preprocess"] != "1" for row in rows):
+                    raise RuntimeError(f"Prefill scores in {csv_path} exclude or lack proof of preprocessing. "
+                                       "Use a new output file.")
         valid_headers = (CSV_FIELDS, LEGACY_PREFILL_CSV_FIELDS, BASE_CSV_FIELDS)
-        if case_name is None and "buffer_layout" in run_meta:
-            allowed = (
-                (CSV_FIELDS, LEGACY_PREFILL_CSV_FIELDS)
-                if run_meta["buffer_layout"] == WFP4A8_PREFILL
-                else (BASE_CSV_FIELDS,)
-            )
-            if existing_header not in allowed:
-                raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
-        elif existing_header == BASE_CSV_FIELDS and run_meta.get("buffer_layout") == WFP4A8_PREFILL:
-            raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
-        elif existing_header not in valid_headers:
+        if case_name is None and "buffer_layout" in run_meta and run_meta["buffer_layout"] != WFP4A8_PREFILL:
+            valid_headers = (BASE_CSV_FIELDS,)
+        if existing_header not in valid_headers:
             raise RuntimeError(f"Incompatible CSV header in {csv_path}. Use a separate output file.")
         if not meta_path.is_file():
             if not force_resume:
@@ -464,6 +465,14 @@ def _check_rank_imbalance(
     return passed
 
 
+def _include_preprocess(quant_mode: str, buffer_layout: str, tokens: int) -> bool:
+    # All Prefill candidates, including the C++ heuristic, time a complete forward.
+    return buffer_layout == WFP4A8_PREFILL or (
+        quant_mode == "wfp4a8" and buffer_layout == "decode_phased"
+        and tokens <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
+    )
+
+
 def _time_candidate_hip_graph(
     runner: MegaMoeRunner,
     y: torch.Tensor,
@@ -478,7 +487,7 @@ def _time_candidate_hip_graph(
     inputs: Optional[Tuple[Any, ...]] = None,
     include_preprocess: bool = False,
 ) -> float:
-    """Capture single fused kernel call in HIP Graph and return cross-rank MAX latency (ms).
+    """Capture one forward in HIP Graph and return cross-rank MAX latency (ms).
 
     - cache_mode == 'cold': per-iter L2 flush + dist.barrier + per-iter hipEvent +
       per-iter cross-rank MAX -> median across iters (matches test_mega_moe_fp8.py).
@@ -489,6 +498,8 @@ def _time_candidate_hip_graph(
 
     import deepgemm.mega as megamoe
 
+    if include_preprocess and inputs is None:
+        raise ValueError("Timing preprocessing requires input tensors")
     is_fused = (
         inputs is not None
         and tactic is not None
@@ -500,7 +511,7 @@ def _time_candidate_hip_graph(
         if is_fused:
             runner.launch(megamoe, y, packed_weights, sym_buf, clamp, tactic, inputs=inputs)
         else:
-            if include_preprocess and inputs is not None:
+            if include_preprocess:
                 runner.preprocess(megamoe, inputs[0], inputs[1], inputs[2], sym_buf, int(inputs[0].shape[0]))
             runner.launch(megamoe, y, packed_weights, sym_buf, clamp, tactic)
 
@@ -781,6 +792,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             if rank == 0:
                 _write_heartbeat(hb_path, {"case_name": args.case_name, "stage": "prepare",
                                            "tokens": T, "start_ts": time.time()})
+            include_preprocess = _include_preprocess(args.quant_mode, args.buffer_layout, T)
             expected_tpe = round(float(T * world_size * topk) / float(E), 6)
 
             # L0 tile utilization gate (optional, overridable via --no-prune).
@@ -932,17 +944,12 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                 "stage": "stage1_l1_quick",
                                 "start_ts": time.time(),
                             })
-                        use_e2e_pre = (
-                            args.quant_mode == "wfp4a8"
-                            and args.buffer_layout == "decode_phased"
-                            and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
-                        )
                         quick_ms[kid] = _time_candidate_hip_graph(
                             runner, y, packed_weights, sym_buf, tactic,
                             warmup=2, iters=6, clamp=clamp,
                             cache_mode="warm", l2_flush_buf=None,
-                            inputs=(x_bal, idx_bal, wt_bal) if use_e2e_pre else None,
-                            include_preprocess=use_e2e_pre,
+                            inputs=(x_bal, idx_bal, wt_bal) if include_preprocess else None,
+                            include_preprocess=include_preprocess,
                         )
                     best_q = min(quick_ms.values())
                     kept_kids = {
@@ -967,9 +974,10 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                         ("balanced", x_bal, idx_bal, wt_bal, bal_samples),
                         ("skew_hot_expert", x_skw, idx_skw, wt_skw, skw_samples),
                     ):
-                        runner.preprocess(megamoe, x_in, idx_in, wt_in, sym_buf, T)
-                        torch.cuda.synchronize()
-                        dist.barrier()
+                        if not prefill:
+                            runner.preprocess(megamoe, x_in, idx_in, wt_in, sym_buf, T)
+                            torch.cuda.synchronize()
+                            dist.barrier()
 
                         for rep in range(args.repeats):
                             order = survivors if (rep % 2 == 0) else list(reversed(survivors))
@@ -985,25 +993,15 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                         "stage": f"stage1_{dist_name}_rep{rep}",
                                         "start_ts": time.time(),
                                     })
-                                use_e2e_pre = (
-                                    args.quant_mode == "wfp4a8"
-                                    and args.buffer_layout == "decode_phased"
-                                    and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
-                                )
                                 ms = _time_candidate_hip_graph(
                                     runner, y, packed_weights, sym_buf, tactic,
                                     warmup=args.warmup, iters=args.iters, clamp=clamp,
                                     cache_mode=args.cache_mode, l2_flush_buf=l2_flush_buf,
-                                    inputs=(x_in, idx_in, wt_in) if use_e2e_pre else None,
-                                    include_preprocess=use_e2e_pre,
+                                    inputs=(x_in, idx_in, wt_in) if include_preprocess else None,
+                                    include_preprocess=include_preprocess,
                                 )
                                 sample_map[kid].append(ms)
 
-                    s1_e2e_pre = (
-                        args.quant_mode == "wfp4a8"
-                        and args.buffer_layout == "decode_phased"
-                        and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
-                    )
                     for cand in survivors:
                         kid = cand.kernel_id
                         min_cos, worst_rel_l2, worst_abs = cand.min_cos, cand.rel_l2, cand.max_abs
@@ -1041,7 +1039,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                 "score_ms": round(score, 6),
                                 "bal_cv": round(bal_cv, 6),
                                 "skew_cv": round(skw_cv, 6),
-                                "includes_preprocess": int(s1_e2e_pre),
+                                "includes_preprocess": int(include_preprocess),
                                 "num_regs": hw_attrs[kid]["num_regs"],
                                 "spill_bytes": hw_attrs[kid]["spill_bytes"],
                                 "max_occ_per_cu": hw_attrs[kid]["max_occ_per_cu"],
@@ -1176,9 +1174,10 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                 ("balanced", x_bal, idx_bal, wt_bal, s2_bal),
                                 ("skew_hot_expert", x_skw, idx_skw, wt_skw, s2_skw),
                             ):
-                                runner.preprocess(megamoe, x_in, idx_in, wt_in, sym_buf, T)
-                                torch.cuda.synchronize()
-                                dist.barrier()
+                                if not prefill:
+                                    runner.preprocess(megamoe, x_in, idx_in, wt_in, sym_buf, T)
+                                    torch.cuda.synchronize()
+                                    dist.barrier()
                                 for rep in range(args.repeats):
                                     if rank == 0:
                                         _write_heartbeat(hb_path, {
@@ -1190,23 +1189,13 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                             "stage": f"stage2_{axis['axis_name']}_{dist_name}_rep{rep}",
                                             "start_ts": time.time(),
                                         })
-                                    use_e2e_pre = (
-                                        args.quant_mode == "wfp4a8"
-                                        and args.buffer_layout == "decode_phased"
-                                        and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
-                                    )
                                     buf.append(_time_candidate_hip_graph(
                                         runner, y, packed_weights, sym_buf, tactic,
                                         warmup=args.warmup, iters=args.iters, clamp=clamp,
                                         cache_mode=args.cache_mode, l2_flush_buf=l2_flush_buf,
-                                        inputs=(x_in, idx_in, wt_in) if use_e2e_pre else None,
-                                        include_preprocess=use_e2e_pre,
+                                        inputs=(x_in, idx_in, wt_in) if include_preprocess else None,
+                                        include_preprocess=include_preprocess,
                                     ))
-                            s2_e2e_pre = (
-                                args.quant_mode == "wfp4a8"
-                                and args.buffer_layout == "decode_phased"
-                                and T <= WFP4A8_FUSED_PREPROCESS_MAX_TOKENS
-                            )
                             med_bal = statistics.median(s2_bal)
                             med_skw = statistics.median(s2_skw)
                             bal_cv = _sample_cv(s2_bal)
@@ -1244,7 +1233,7 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
                                     "score_ms": round(score, 6),
                                     "bal_cv": round(bal_cv, 6),
                                     "skew_cv": round(skw_cv, 6),
-                                    "includes_preprocess": int(s2_e2e_pre),
+                                    "includes_preprocess": int(include_preprocess),
                                     "num_regs": hw_attrs[kid]["num_regs"],
                                     "spill_bytes": hw_attrs[kid]["spill_bytes"],
                                     "max_occ_per_cu": hw_attrs[kid]["max_occ_per_cu"],

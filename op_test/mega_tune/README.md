@@ -105,7 +105,7 @@ python3 op_test/mega_tune/driver.py \
 
 原 CU72 Prefill 表中的 `b512_fp8`、`b1024_fp8` 和 `b8192_fp8` 对应旧实例。原始文件保留为 `.json.retired`，不会参与 AOT 裁剪、打包或选核。该设备重新调优前，Prefill 使用原生默认实例。更新时请在目标设备上用新扩展重新生成并回放，不能直接替换旧表中的实例名。
 
-用 [Prefill 专用用例](cases/wfp4a8_prefill_cases.yml) 分别调优三种回传格式。专用任务固定 `wfp4a8_decode=False`，仅生成 Prefill 精确表。默认 FP8。可通过 YAML 顶层或单个 case 的 `return_format` 选择格式，命令行 `--combine-dtype` 优先。统一和 Decode 任务都不接受该覆盖项。每次更换格式或拓扑时使用独立的输出目录，重新生成配置时保持同样的选项。
+用 [Prefill 专用用例](cases/wfp4a8_prefill_cases.yml) 分别调优三种回传格式。专用任务固定 `wfp4a8_decode=False`，仅生成按容量隔离的 Prefill 表。默认 FP8。可通过 YAML 顶层或单个 case 的 `return_format` 选择格式，命令行 `--combine-dtype` 优先。统一和 Decode 任务都不接受该覆盖项。每次更换格式或拓扑时使用独立的输出目录，重新生成配置时保持同样的选项。
 
 ```bash
 # 在目标设备检查 V4.1 EP8 容量为 1024 时的候选和实际调度参数
@@ -131,9 +131,9 @@ test -f "$table" && DG_MEGA_CONFIG="$table" python3 -m deepgemm.mega.tune inspec
 
 - YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。每个容量用不同的 case 名。`raw_results.meta.json` 记录各 case 的容量、输入布局、回传格式、已编译候选和空 rank 检查选项。共享 CSV 的 `input_bucket` 仅标记初始化时的首选实例族。Matrix 和 MatrixOverlap 都可消费 K8 输入，在同一回传格式下共同参与选优。
 - 使用原始 FP4 编码和通道级 FP32 缩放因子，在计时前调用 `transform_weights_for_mega_moe(..., mode="wfp4a8", tile256=True)` 生成单平面 Packed8 权重。V4.2 EP8 容量达到 2048 时默认初始化选择 NG4 的通用路径。调优表只在满足 NG1 特化条件时可用。分别验证强制 NG1 的特化回放和无环境覆盖的默认执行，避免在统一调优进程外全局设置 NG1 影响自动选路。
-- Runner 固定 NG1，使用 Prefill CI 的分组 FP8 参考。先在均衡输入上逐 rank 校验有限值、余弦 ≥ 0.999 和相对 L2 ≤ 0.03。再对均衡与热点两种路由计时，分数为 0.6 × 均衡中位数 + 0.4 × 热点中位数。Graph 捕获 `runner.launch`，输入预处理在计时区间外。`--check-rank-imbalance` 在写入 OK 之前检查每个候选在含空 rank 的输入上有无 NaN 或 Inf，失败与超时的候选不参与选优。
+- Runner 固定 NG1，使用 Prefill CI 的分组 FP8 参考。先在均衡输入上逐 rank 校验有限值、余弦 ≥ 0.999 和相对 L2 ≤ 0.03。再对均衡与热点两种路由计时，分数为 0.6 × 均衡中位数 + 0.4 × 热点中位数。快速筛选、Stage 1 和 Stage 2 的 Graph 均捕获一次预处理和一次前向，包含 Prepare、通信、GEMM 与 Combine。C++ 默认与候选使用相同口径。权重打包、Graph 捕获和冷缓存清理不计时。成功行必须有 `includes_preprocess=1`。请用新目录调优，旧成绩不能用于续调或重新聚合。`--check-rank-imbalance` 在写入 OK 之前检查每个候选在含空 rank 的输入上有无 NaN 或 Inf，失败与超时的候选不参与选优。
 - Stage 2 搜索 `num_dispatch_ctas` 以及成对的 `prepull_experts`、`pull_ctas`。省略该对参数使用本档默认值，0/0 关闭预拉取。运行前清除 `W4A8_GRID`、`W4A8_NDISP`、`W4A8_WFP4A8_W8`、`W4A8_L1_PREPULL_EXPERTS` 和 `W4A8_L1_PULL_SMS` 等手动覆盖。
-- 配置按容量、拓扑、CU 与回传格式隔离。FP8 沿用 `_CU64.json`，INT8 和 BF16 分别以 `_CU64_int8.json` 和 `_CU64_bf16.json` 结尾。只查实测的本地 T。未测 T、元数据不匹配或无合法候选时走同阶段 C++ 默认。发布前另测含预处理的完整前向并核对各 rank 的派发。
+- 配置按容量、拓扑、CU 与回传格式隔离。FP8 沿用 `_CU64.json`，INT8 和 BF16 分别以 `_CU64_int8.json` 和 `_CU64_bf16.json` 结尾。在同一容量内按本地实际行数 T 向上查找首个不小于 T 的桶。例如表中相邻桶为 3584 和 4096 时，3721 复用 4096 的配置，实际仍处理 3721 行。未指定的启动参数由 C++ 按实际 T 补齐。零行、超过末桶、元数据不匹配、显式回退或该桶无合法候选时走同阶段 C++ 默认，不跨桶搜索。建议将容量本身列入调优点。发布前另测含预处理的完整前向并核对各 rank 的派发。
 
 ### 3. 多机调优（`torchrun` + HIP Fabric）
 

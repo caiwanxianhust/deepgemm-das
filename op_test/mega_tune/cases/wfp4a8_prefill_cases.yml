@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 # BM64 Prefill, NG1, raw channelwise weight scales.
-# Keep exact-size runs and the long-lived 8192 buffer in distinct contracts.
+# Keep exact-size runs and long-lived buffers in distinct contracts.
 # Use a separate output directory for each --combine-dtype.
 quant_mode: wfp4a8
 weight_layout: hipc_n32_tile256_bf8
@@ -43,7 +43,25 @@ cases:
   - <<: *v41
     name: v41_ep8_cap8192
     capacity: 8192
-    tokens: [256, 512, 1024, 2048, 4096, 8192]
+    tokens: [256, 384, 512, 768, 1024, 1500, 1536, 2048, 2560, 3072, 3584,
+             4096, 4608, 5120, 6144, 7168, 8192]
+
+  - <<: *v41
+    name: v41_ep8_cap10240
+    capacity: 10240
+    tokens: [10240]
+
+  - <<: *v41
+    name: v41_ep8_cap12288
+    capacity: 12288
+    tokens: [12288]
+
+  - <<: *v41
+    name: v41_ep8_cap14336
+    capacity: 14336
+    tokens: [256, 384, 512, 768, 1024, 1500, 1536, 2048, 2560, 3072, 3584,
+             4096, 4608, 5120, 6144, 7168, 8192, 9216, 10240, 11264, 12288,
+             13312, 14336]
 
   - <<: *v41
     name: v41_ep8_cap6144
