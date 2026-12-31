@@ -97,6 +97,16 @@ inline Bm64Plan resolve_prefill_plan(const PrefillModel& model, int tokens, int 
             schedule.pull_ctas, PrefillTileBase::kTotalWarps, variant};
 }
 
+inline int PrefillOptions::checked_ngroup(int ih, int tokens) const {
+    // Each L1 tile produces 256 columns after SwiGLU. A group must contain whole tiles.
+    const int tiles = ih / 256;
+    const int group = l1_ngroup(ih, tokens);
+    TORCH_CHECK(group >= 1 && group <= 4, "W4A8_L1_NGROUP must be in [1, 4], got ", group);
+    TORCH_CHECK(tiles % group == 0, "W4A8_L1_NGROUP=", group,
+                " must divide the number of L1 tiles (", tiles, " for IH=", ih, ")");
+    return group;
+}
+
 inline int PrefillOptions::checked_grid(int default_grid) const {
     const int blocks = grid.value_or(default_grid);
     TORCH_CHECK(blocks > 0 && blocks <= kPrefillMaxShards,

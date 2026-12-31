@@ -31,6 +31,7 @@ struct PrefillOptions {
         return ngroup.value_or(tiles % 4 == 0 && tokens >= 2048 ? 4 : 1);
     }
 
+    int checked_ngroup(int ih, int tokens) const;
     int checked_grid(int default_grid) const;
 };
 

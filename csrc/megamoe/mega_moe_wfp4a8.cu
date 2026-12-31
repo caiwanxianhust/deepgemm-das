@@ -154,27 +154,6 @@ static int check_prefill_weights(const torch::Tensor& l1, const torch::Tensor& l
     return ih;
 }
 
-// These legacy switches are still accepted, but only the production BM64
-// configuration is compiled. The quantization group varies by shape and T.
-static int check_prefill_options(const PrefillOptions& options, int ih, int tokens) {
-    const int bm = env_int("W4A8_BM").value_or(64);
-    const auto* layout = std::getenv("W4A8_L1_LAYOUT");
-    const int tail = env_int("W4A8_L2_PREEMPT_TAIL").value_or(48);
-    TORCH_CHECK(bm == 64, "WFP4A8 currently supports BM=64 only, got W4A8_BM=", bm);
-    TORCH_CHECK(!layout || !*layout || std::string_view(layout) == "tile256",
-                "WFP4A8 BM=64 requires W4A8_L1_LAYOUT=tile256, got ", layout);
-    TORCH_CHECK(tail == 48, "WFP4A8 requires W4A8_L2_PREEMPT_TAIL=48, got ", tail);
-    TORCH_CHECK(env_int("W4A8_SPIN_TRAP").value_or(0) == 0,
-                "This WFP4A8 build disables spin trap; set W4A8_SPIN_TRAP=0");
-
-    const int ngroup = options.l1_ngroup(ih, tokens);
-    const int tiles = ih / 256;
-    TORCH_CHECK(ngroup >= 1 && ngroup <= 4, "W4A8_L1_NGROUP must be 1, 2, 3 or 4, got ", ngroup);
-    TORCH_CHECK(tiles % ngroup == 0, "W4A8_L1_NGROUP=", ngroup,
-                " needs 2*IH/512 divisible, got ", tiles, " L1 N tiles for IH=", ih);
-    return ngroup;
-}
-
 // Generic kernels receive TopK, H and IH at launch.
 static KernelHandle resolve_generic_handle(int ngroup, CombineType combine) {
     auto desc = Wfp4a8PrefillW4TileSpec<1>::kDesc;
@@ -344,7 +323,7 @@ static void wfp4a8_mega_moe_launch(
         get_local_buffer_total_bytes(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, ih));
 
     const auto options = prefill_options();
-    const int ngroup = check_prefill_options(options, ih, num_tokens);
+    const int ngroup = options.checked_ngroup(ih, num_tokens);
     const auto config = select_prefill(ep, num_max_tokens_per_rank,
                                        num_topk, hidden, ih, num_cus, options,
                                        KernelRegistry::instance(), specialized);
