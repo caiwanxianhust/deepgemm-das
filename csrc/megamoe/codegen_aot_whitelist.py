@@ -45,7 +45,7 @@ TRAIT_FUSE_COMPLETION = 1 << 1
 TRAIT_PACK_FUSED = TRAIT_PACK_SCATTER | TRAIT_FUSE_COMPLETION
 
 # Mirror wfp4a8::prefill_traits in core/mega_moe_contract.h.
-WFP4A8_PREFILL_VARIANTS = {"generic": 0, "m80": 1, "matrix": 2, "overlap": 3}
+WFP4A8_PREFILL_VARIANTS = {"generic": 0, "matrix": 2, "overlap": 3}
 WFP4A8_COMBINE_SHIFT = 6
 WFP4A8_COMBINE_TYPES = {"int8": 0, "fp8": 1, "bf16": 2}
 

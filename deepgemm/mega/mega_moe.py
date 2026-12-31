@@ -666,7 +666,7 @@ def _init_wfp4a8_buffer(group, shape, transport, decode, combine_dtype=None):
         )
         sizes = get_size(*shape)
         forced = dispatcher is not None and dispatcher.has_env_override
-        # Generic and LinearM80 can both read linear rows, but use different
+        # Generic and specialized kernels share K8 input but use different
         # synchronization protocols and default return formats.
         signature = (shape, transport, is_decode, config.layout, config.specialized, combine_dtype)
     except Exception as exc:

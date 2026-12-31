@@ -115,6 +115,8 @@ static constexpr int kMaxExpertsPerLane  = (kMaxExpertsPerRank + 63) / 64;  // 4
 // 104/rank). Still saves half the static LDS vs kMaxExpertsPerLane=4.
 // Host w4a8_mega_moe_launch guards num_experts_per_rank <= 64 * this cap.
 static constexpr int kW4A8ExpertsPerLaneCap = 2;
+static constexpr int kPrefillMaxRanks = 8;  // ReturnRow reserves three bits for rank.
+static constexpr int kPrefillMaxEPR = kWarpSize * kW4A8ExpertsPerLaneCap;
 static constexpr int kMaxRanks           = 128;
 static constexpr int kMaxRanksPerLane    = (kMaxRanks + 63) / 64;            // 2
 

@@ -129,7 +129,7 @@ test -f "$table" && DG_MEGA_CONFIG="$table" python3 -m deepgemm.mega.tune inspec
   --experts 384 --ep 8 --capacity 1024 --tokens 1024 --combine-dtype int8
 ```
 
-- YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。每个容量用不同的 case 名。`raw_results.meta.json` 记录各 case 的容量、输入布局、回传格式、已编译候选和空 rank 检查选项。共享 CSV 的 `input_bucket` 仅标记初始化时的首选实例族。Matrix 和 MatrixOverlap 都可消费 K8 输入，在同一回传格式下共同参与选优。
+- YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。每个容量用不同的 case 名。`raw_results.meta.json` 记录各 case 的容量、输入布局、回传格式、已编译候选和空 rank 检查选项。Prefill 预处理统一写入 K8。共享 CSV 的 `input_bucket` 仅标记初始化时的首选调度，1024 对应常规调度（ID 保留 `matrix`），8192 对应 L2 与 Combine 重叠（`overlap`）。同一回传格式下，各模型已注册的调度共同参与选优。GEMM 按实际有效行数选择分块。旧 `m80` 表需要重新调优。
 - 使用原始 FP4 编码和通道级 FP32 缩放因子，在计时前调用 `transform_weights_for_mega_moe(..., mode="wfp4a8", tile256=True)` 生成单平面 Packed8 权重。V4.2 EP8 容量达到 2048 时默认初始化选择 NG4 的通用路径。调优表只在满足 NG1 特化条件时可用。分别验证强制 NG1 的特化回放和无环境覆盖的默认执行，避免在统一调优进程外全局设置 NG1 影响自动选路。
 - Runner 固定 NG1，使用 Prefill CI 的分组 FP8 参考。先在均衡输入上逐 rank 校验有限值、余弦 ≥ 0.999 和相对 L2 ≤ 0.03。再对均衡与热点两种路由计时，分数为 0.6 × 均衡中位数 + 0.4 × 热点中位数。快速筛选、Stage 1 和 Stage 2 的 Graph 均捕获一次预处理和一次前向，包含 Prepare、通信、GEMM 与 Combine。C++ 默认与候选使用相同口径。权重打包、Graph 捕获和冷缓存清理不计时。成功行必须有 `includes_preprocess=1`。请用新目录调优，旧成绩不能用于续调或重新聚合。`--check-rank-imbalance` 在写入 OK 之前检查每个候选在含空 rank 的输入上有无 NaN 或 Inf，失败与超时的候选不参与选优。
 - Stage 2 搜索 `num_dispatch_ctas` 以及成对的 `prepull_experts`、`pull_ctas`。省略该对参数使用本档默认值，0/0 关闭预拉取。运行前清除 `W4A8_GRID`、`W4A8_NDISP`、`W4A8_WFP4A8_W8`、`W4A8_L1_PREPULL_EXPERTS` 和 `W4A8_L1_PULL_SMS` 等手动覆盖。

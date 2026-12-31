@@ -558,7 +558,7 @@ def aggregate_csv(
             expected = round(tokens * int(r["num_ranks"]) * int(r["num_topk"]) / int(r["num_experts"]), 6)
             if (capacity % 64 or not 0 < tokens <= capacity
                     or float(r["expected_tokens_per_expert"]) != expected
-                    or bucket not in (512, 1024, 8192)
+                    or bucket not in (1024, 8192)
                     or return_format not in ("fp8", "int8", "bf16") or int(r["l1_ngroup"]) != 1):
                 raise ValueError(f"Invalid WFP4A8 prefill contract for {key}")
             if prefill_buckets.get(key, bucket) != bucket:
@@ -567,16 +567,15 @@ def aggregate_csv(
             # Standalone CSV imports lack that manifest. Accept only known
             # specializations there, never the retired b<capacity> IDs.
             case = prefill_cases.get(r.get("case_name"), {})
-            layout = case.get("input_layout", "linear" if bucket == 512 else "k8")
-            if layout not in ("linear", "k8") or prefill_layouts.get(key, layout) != layout:
-                raise ValueError(f"Invalid or conflicting Prefill input layout for {key}")
+            layout = case.get("input_layout", "k8")
+            if layout != "k8":
+                raise ValueError(f"Invalid Prefill input layout for {key}")
             kid = r["kernel_id"] or ""
             if kid != CPP_HEURISTIC_ID:
                 allowed = case.get("kernel_ids")
                 if allowed is None:
-                    variants = ("m80",) if layout == "linear" else ("matrix", "overlap")
                     allowed = {f"wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_{v}_{return_format}"
-                               for v in variants}
+                               for v in ("matrix", "overlap")}
                 if kid not in allowed or not kid.startswith("wfp4a8_prefill.") or not kid.endswith(f"_{return_format}"):
                     raise ValueError(f"Prefill kernel {kid!r} does not match the buffer or return format")
             prefill_layouts[key] = layout

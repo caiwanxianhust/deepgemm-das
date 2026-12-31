@@ -435,45 +435,30 @@ struct CombineLayout {
     static_assert(Hidden % 256 == 0 && kRowBytes <= 2 * Hidden);
 };
 
-// Variant describes generated code. Buffer capacity is a runtime property.
-enum class PrefillVariant : uint32_t { Generic, LinearM80, Matrix, MatrixOverlap };
-
-enum class InputLayout { Linear, K8 };
-
-constexpr bool uses_matrix(PrefillVariant v) {
-    return v == PrefillVariant::Matrix || v == PrefillVariant::MatrixOverlap;
-}
+// Registry IDs describe the launch schedule. Keep the published matrix
+// and overlap IDs and hashes independent of how a GEMM processes its rows.
+enum class PrefillVariant : uint32_t { Generic = 0, Standard = 2, Overlap = 3 };
 
 inline const char* variant_name(PrefillVariant v) {
     switch (v) {
-        case PrefillVariant::Generic:       return "generic";
-        case PrefillVariant::LinearM80:     return "m80";
-        case PrefillVariant::Matrix:        return "matrix";
-        case PrefillVariant::MatrixOverlap: return "overlap";
+        case PrefillVariant::Generic:  return "generic";
+        case PrefillVariant::Standard: return "matrix";
+        case PrefillVariant::Overlap:  return "overlap";
     }
     throw std::invalid_argument("Invalid WFP4A8 Prefill variant");
 }
 
 inline PrefillVariant parse_variant(std::string_view name) {
-    for (auto v : {PrefillVariant::Generic, PrefillVariant::LinearM80,
-                   PrefillVariant::Matrix, PrefillVariant::MatrixOverlap})
+    for (auto v : {PrefillVariant::Generic, PrefillVariant::Standard, PrefillVariant::Overlap})
         if (name == variant_name(v)) return v;
     throw std::invalid_argument("Invalid WFP4A8 Prefill variant: " + std::string(name));
 }
 
-constexpr InputLayout prefill_input_order(PrefillVariant v) {
-    return uses_matrix(v) ? InputLayout::K8 : InputLayout::Linear;
-}
-
-constexpr const char* layout_name(InputLayout layout) {
-    return layout == InputLayout::K8 ? "k8" : "linear";
-}
-
-// Only exact-topology tiles participate in Tune. Generic BF16 can convert
-// preprocessed input at Pull time, including manual linear input.
+// Preprocess always writes K8. Generic additionally accepts manually
+// populated linear input, so it has no fixed layout in the Tune registry.
+inline constexpr const char* kPrefillInputLayout = "k8";
 constexpr const char* input_layout(PrefillVariant v) {
-    if (v == PrefillVariant::Generic) return "";
-    return layout_name(prefill_input_order(v));
+    return v == PrefillVariant::Generic ? "" : kPrefillInputLayout;
 }
 
 // Two independent two-bit fields. Mirror in codegen_aot_whitelist.py.
@@ -482,7 +467,8 @@ constexpr uint32_t kCombineShift = 6;
 constexpr uint32_t kCombineMask = 3u << kCombineShift;
 
 constexpr uint32_t prefill_traits(PrefillVariant variant, CombineType combine) {
-    if (variant > PrefillVariant::MatrixOverlap || combine < CombineType::Int8 ||
+    if ((variant != PrefillVariant::Generic && variant != PrefillVariant::Standard &&
+         variant != PrefillVariant::Overlap) || combine < CombineType::Int8 ||
         combine > CombineType::Bf16)
         throw std::invalid_argument("Invalid WFP4A8 Prefill variant or return format");
     return (static_cast<uint32_t>(variant) << kVariantShift) |
@@ -521,6 +507,7 @@ struct PrefillTileBase : BaseGemmTileSpec<64, 64, 512, 512, 8, 2, 2> {
 // Generic registration and runtime lookup share the same descriptor.
 struct PrefillW4TileBase : BaseGemmTileSpec<64, 64, 512, 512, 4, 2, 3> {
     static constexpr auto kVariant = PrefillVariant::Generic;
+    static constexpr bool kOverlapCombine = false;
     static constexpr bool kFastFp4Activation = false;
 
     static constexpr KernelDescriptor make_descriptor(uint32_t ngroup, CombineType combine) {
@@ -539,6 +526,7 @@ struct PrefillW4TileBase : BaseGemmTileSpec<64, 64, 512, 512, 4, 2, 3> {
 template <wfp4a8::PrefillVariant Variant, wfp4a8::CombineType C = wfp4a8::CombineType::Fp8>
 struct Wfp4a8PrefillTileSpec : wfp4a8::PrefillTileBase {
     static constexpr auto kVariant = Variant;
+    static constexpr bool kOverlapCombine = Variant == wfp4a8::PrefillVariant::Overlap;
     static constexpr auto kCombineType = C;
     static constexpr KernelDescriptor kDesc = make_descriptor(Variant, C);
     static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);

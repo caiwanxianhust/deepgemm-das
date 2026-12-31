@@ -13,12 +13,9 @@ inline constexpr uint32_t kPrepareThreads = 256;
 
 namespace prepare_dispatch {
 
-using Problem = ProblemSpec<6, 5120, 2304, 48, 8>;
-constexpr uint32_t kExperts = Problem::kNR * Problem::kEPR;
-constexpr uint32_t kFirstShard = 1 + Problem::kEPR;  // Control, then per-expert peaks.
+using Problem = ProblemSpec<6, 5120, 2304>;
 constexpr uint32_t kBatch = 8;  // Routes per thread before reserving global offsets.
-static_assert(kPrepareThreads % kWarpSize == 0 && Problem::kNR <= kPrepareThreads);
-static_assert(Problem::kTopK <= Problem::kNR, "all routes to one expert must fit its source slice");
+static_assert(kPrepareThreads % kWarpSize == 0 && kPrefillMaxRanks <= kPrepareThreads);
 
 struct Args {
     uint32_t src_rank;
@@ -35,9 +32,9 @@ struct Args {
 // tokens. The smallest possible pool already includes per-expert padding.
 __device__ __forceinline__ uint32_t* local_bins(const HCUMegaMoeWorkspace& ws,
                                                uint32_t* arrivals) {
-    constexpr uint32_t min_rows = Problem::kEPR * (kMaxCandidateBlockM - 1);
-    static_assert(min_rows / kMinCandidateBlockM >= (min_rows + 63) / 64 + kExperts);
-    return arrivals + ws.num_max_pool_blocks - kExperts;
+    constexpr auto min_blocks = (kMaxCandidateBlockM - 1) / kMinCandidateBlockM;
+    static_assert(min_blocks - (min_blocks + 7) / 8 >= kPrefillMaxRanks);
+    return arrivals + ws.num_max_pool_blocks - ws.num_experts;
 }
 
 // SymmBuffer zeros both control regions before exposing any input
@@ -47,7 +44,7 @@ __device__ __forceinline__ uint32_t* local_bins(const HCUMegaMoeWorkspace& ws,
 __device__ __forceinline__ void publish(const HCUMegaMoeWorkspace& ws, uint32_t* arrivals,
                                         uint32_t shards) {
     auto* pending = local_bins(ws, arrivals);
-    for (uint32_t i = threadIdx.x; i < kExperts; i += blockDim.x) {
+    for (uint32_t i = threadIdx.x; i < ws.num_experts; i += blockDim.x) {
         const uint32_t n = pending[i];
         pending[i] = 0;
         *ws.get_expert_send_count_ptr(i) = (uint64_t(shards) << 32) | n;
@@ -76,28 +73,29 @@ __device__ __forceinline__ void clear_missing(uint8_t* base, uint32_t pos, bool 
 // One CTA owns one virtual shard. The local retired epoch is stable until
 // the following fused kernel retires. Never wait for CTA 0 of this launch.
 __device__ __forceinline__ void run_shard(uint8_t* sym, uint32_t capacity, const Args& args,
-                                          uint32_t* arrivals) {
+                                          uint32_t* arrivals, uint32_t ranks, uint32_t experts) {
+    const uint32_t epr = experts / ranks;
     const uint32_t tid = threadIdx.x;
-    const uint32_t shard = blockIdx.x - kFirstShard;
-    auto* base = get_workspace_base(sym, Problem::kNR);
-    HCUMegaMoeWorkspace ws(base, Problem::kNR, kExperts, capacity, Problem::kTopK);
+    const uint32_t shard = blockIdx.x - (1 + epr);
+    auto* base = get_workspace_base(sym, ranks);
+    HCUMegaMoeWorkspace ws(base, ranks, experts, capacity, Problem::kTopK);
     auto* pending = local_bins(ws, arrivals ? arrivals : ws.get_l1_arrival_count_ptr());
     const uint64_t expert_stride = uint64_t(ws.num_ranks) * ws.num_max_recv_tokens_per_expert;
-    __shared__ uint32_t histogram[kExperts];
-    __shared__ uint32_t* index_rows[Problem::kNR];
+    __shared__ uint32_t histogram[kPrefillMaxRanks * kPrefillMaxEPR];
+    __shared__ uint32_t* index_rows[kPrefillMaxRanks];
     __shared__ uint8_t* combine;
-    if (tid < Problem::kNR) {
+    if (tid < ranks) {
         auto* local = reinterpret_cast<Wfp4a8Mailbox*>(base);
         const uint64_t prev = __hip_atomic_load(&local->retired_epoch, __ATOMIC_ACQUIRE,
                                                  __HIP_MEMORY_SCOPE_SYSTEM);
-        auto* remote = get_workspace_base(get_peer_buffer_ptrs(sym)[tid], Problem::kNR);
+        auto* remote = get_workspace_base(get_peer_buffer_ptrs(sym)[tid], ranks);
         auto* peer = reinterpret_cast<Wfp4a8Mailbox*>(remote);
         if (prev >= 2) {
             while (__hip_atomic_load(&peer->retired_epoch, __ATOMIC_ACQUIRE,
                                      __HIP_MEMORY_SCOPE_SYSTEM) < prev - 1)
                 __builtin_amdgcn_s_sleep(1);
         }
-        HCUMegaMoeWorkspace dst(remote, Problem::kNR, kExperts, capacity, Problem::kTopK);
+        HCUMegaMoeWorkspace dst(remote, ranks, experts, capacity, Problem::kTopK);
         dst.slot = prev & 1u;
         index_rows[tid] = dst.get_src_token_topk_idx_ptr(0, args.src_rank);
         if (tid == 0)
@@ -107,7 +105,7 @@ __device__ __forceinline__ void run_shard(uint8_t* sym, uint32_t capacity, const
     const uint32_t routes = args.tokens * Problem::kTopK;
     const uint32_t stride = args.shards * kPrepareThreads;
     for (uint32_t head = shard * kPrepareThreads; head < routes; head += kBatch * stride) {
-        for (uint32_t i = tid; i < kExperts; i += kPrepareThreads)
+        for (uint32_t i = tid; i < experts; i += kPrepareThreads)
             histogram[i] = 0;
         int expert[kBatch];
         #pragma unroll
@@ -115,7 +113,7 @@ __device__ __forceinline__ void run_shard(uint8_t* sym, uint32_t capacity, const
             const uint32_t pos = head + tid + q * stride;
             // Validate the full ID before narrowing it to an LDS or peer index.
             const int64_t id = pos < routes ? args.ids[pos] : -1;
-            expert[q] = static_cast<uint64_t>(id) < kExperts ? static_cast<int>(id) : -1;
+            expert[q] = static_cast<uint64_t>(id) < experts ? static_cast<int>(id) : -1;
         }
         __syncthreads();
 
@@ -130,7 +128,7 @@ __device__ __forceinline__ void run_shard(uint8_t* sym, uint32_t capacity, const
         __syncthreads();
 
         // Replace each nonempty bin with the base of its contiguous range.
-        for (uint32_t i = tid; i < kExperts; i += kPrepareThreads) {
+        for (uint32_t i = tid; i < experts; i += kPrepareThreads) {
             const uint32_t n = histogram[i];
             if (n)
                 histogram[i] = __hip_atomic_fetch_add(pending + i, n,
@@ -144,8 +142,8 @@ __device__ __forceinline__ void run_shard(uint8_t* sym, uint32_t capacity, const
             if (expert[q] >= 0) {
                 const uint32_t e = expert[q];
                 const uint32_t row = histogram[e] + ordinal[q];
-                const uint64_t offset = (e % Problem::kEPR) * expert_stride;
-                index_rows[e / Problem::kEPR][offset + row] = pos;
+                const uint64_t offset = (e % epr) * expert_stride;
+                index_rows[e / epr][offset + row] = pos;
             }
             clear_missing(combine, pos, expert[q] < 0 && pos < routes);
         }
@@ -158,7 +156,7 @@ __device__ __forceinline__ void run_shard(uint8_t* sym, uint32_t capacity, const
 
 template <typename P, typename T>
 inline constexpr bool kDispatchInPrepare =
-    !DG_W4A8_WATCHDOG && T::kCombineType == CombineType::Fp8 && uses_matrix(T::kVariant) &&
+    !DG_W4A8_WATCHDOG && T::kCombineType == CombineType::Fp8 && T::kTotalWarps == 8 &&
     std::is_same_v<P, prepare_dispatch::Problem>;
 
 // CTA 0 prepares control state. FP8 return adds one CTA per local expert.
@@ -170,9 +168,10 @@ __global__ void wfp4a8_prepare_kernel(uint8_t* sym, uint8_t* local_control,
                                      uint32_t ranks, uint32_t experts, uint32_t capacity,
                                      uint32_t topk, bool use_cached, const float* l2sf, float* peak, int hidden,
                                      prepare_dispatch::Args dispatch) {
-    if (C == CombineType::Fp8 && dispatch.shards && blockIdx.x >= prepare_dispatch::kFirstShard) {
+    if (C == CombineType::Fp8 && dispatch.shards && blockIdx.x >= 1 + experts / ranks) {
         prepare_dispatch::run_shard(sym, capacity, dispatch,
-                                    use_cached ? reinterpret_cast<uint32_t*>(local_control) : nullptr);
+                                    use_cached ? reinterpret_cast<uint32_t*>(local_control) : nullptr,
+                                    ranks, experts);
         return;
     }
     if (C == CombineType::Fp8 && blockIdx.x) {

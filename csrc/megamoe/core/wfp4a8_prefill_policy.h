@@ -48,8 +48,7 @@ struct PrefillSchedule {
     int pull_ctas;         // CTAs that continue pulling the remaining experts.
 };
 
-// Capacity fixes the input order for all peers. Local token counts can only
-// switch between implementations that consume the same order.
+// Capacity bounds the buffer. Local token counts select a launch schedule.
 struct PrefillLoad {
     int tokens;
     int capacity;
@@ -62,7 +61,7 @@ constexpr PrefillSchedule full_pull(const PrefillLoad&, PrefillVariant) {
 }
 
 constexpr PrefillSchedule v41_ep4(const PrefillLoad& load, PrefillVariant variant) {
-    if (load.cus == 64 && uses_matrix(variant) && load.tokens >= 1024)
+    if (load.cus == 64 && load.tokens >= 1024)
         return {load.tokens == 1024 ? 13 : 24, 2, 14};
     return full_pull(load, variant);
 }
@@ -89,12 +88,11 @@ constexpr PrefillSchedule measured_ep8(const PrefillLoad& load) {
     }
 }
 
-// The buffer selects the input order. Only the native fallback chooses
-// between compatible implementations using the local token count.
+// Only the native fallback chooses a schedule using the local token count.
 constexpr PrefillVariant v41_ep8_variant(const PrefillLoad& load, PrefillVariant preferred) {
-    if (!uses_matrix(preferred) || load.combine == CombineType::Bf16) return preferred;
+    if (preferred == PrefillVariant::Generic || load.combine == CombineType::Bf16) return preferred;
     if (load.cus == 64 && load.tokens == 2048 && load.capacity > load.tokens) return preferred;
-    return load.tokens <= 2048 ? PrefillVariant::Matrix : PrefillVariant::MatrixOverlap;
+    return load.tokens <= 2048 ? PrefillVariant::Standard : PrefillVariant::Overlap;
 }
 
 constexpr PrefillSchedule v41_ep8(const PrefillLoad& load, PrefillVariant variant) {
@@ -102,7 +100,7 @@ constexpr PrefillSchedule v41_ep8(const PrefillLoad& load, PrefillVariant varian
     const auto measured = measured_ep8(load);
     // With spare capacity the 64-CU 2K case keeps Overlap and 14 Pull CTAs.
     if (cus == 64 && tokens == 2048 && capacity > tokens) return measured;
-    if (uses_matrix(variant)) {
+    if (variant != PrefillVariant::Generic) {
         const bool quantized = combine != CombineType::Bf16;
         if (tokens >= 2048 && (quantized || !measured.dispatch_shards)) {
             const bool use_26 = tokens == 2048 || (tokens == 4096 && cus == 64);
@@ -141,7 +139,7 @@ constexpr bool standard_capacity(int capacity) {
     return capacity >= 256 && capacity <= 8192 && (capacity & (capacity - 1)) == 0;
 }
 
-enum class PrefillTiles { LinearOnly, LinearAndMatrix };
+enum class PrefillSchedules { StandardOnly, WithOverlap };
 
 using OptionsFn = bool (*)(const PrefillOptions&, int ih, int capacity);
 using VariantFn = PrefillVariant (*)(const PrefillLoad&, PrefillVariant);
@@ -149,7 +147,7 @@ using ScheduleFn = PrefillSchedule (*)(const PrefillLoad&, PrefillVariant);
 
 struct PrefillModel {
     int topk, hidden, ih, epr, ranks;
-    PrefillTiles tiles;
+    PrefillSchedules schedules;
     bool (*accepts_capacity)(int);
     OptionsFn accepts_options;
     ScheduleFn defaults;
@@ -164,8 +162,14 @@ struct PrefillModel {
     PrefillVariant preferred(int capacity, int cus) const {
         if (!cu_mask_matches(cu_mask, cus) || !accepts_capacity(capacity))
             return PrefillVariant::Generic;
-        if (tiles == PrefillTiles::LinearOnly || capacity <= 512) return PrefillVariant::LinearM80;
-        return capacity <= 2048 ? PrefillVariant::Matrix : PrefillVariant::MatrixOverlap;
+        return schedules == PrefillSchedules::WithOverlap && capacity > 2048
+            ? PrefillVariant::Overlap : PrefillVariant::Standard;
+    }
+
+    bool supports(PrefillVariant variant, int capacity, int cus) const {
+        if (preferred(capacity, cus) == PrefillVariant::Generic) return false;
+        return variant == PrefillVariant::Standard ||
+               (variant == PrefillVariant::Overlap && schedules == PrefillSchedules::WithOverlap);
     }
 };
 
@@ -176,23 +180,23 @@ using DSparkEP8 = ProblemSpec<3, 5120, 2304, 48, 8>;
 using V42EP8    = ProblemSpec<8, 6144, 2048, 32, 8>;
 
 template <typename P>
-constexpr PrefillModel prefill_model(PrefillTiles tiles, bool (*capacity)(int),
+constexpr PrefillModel prefill_model(PrefillSchedules schedules, bool (*capacity)(int),
                                      OptionsFn accepts_options, ScheduleFn defaults = full_pull,
                                      uint32_t cu_mask = kCuMask64Or72, VariantFn variant = nullptr) {
     static_assert(P::kNR && P::kTopK && P::kHidden && P::kIH, "A specialization needs a complete problem");
-    return {P::kTopK, P::kHidden, P::kIH, P::kEPR, P::kNR, tiles, capacity, accepts_options,
+    return {P::kTopK, P::kHidden, P::kIH, P::kEPR, P::kNR, schedules, capacity, accepts_options,
             defaults, cu_mask, variant};
 }
 
 // Registration and runtime lookup share this ordered list. Each entry
 // expands to all three return formats. Unlisted problems use Generic.
 inline constexpr PrefillModel kPrefillModels[] = {
-    prefill_model<V41EP8>(PrefillTiles::LinearAndMatrix, fits_return_rows<V41EP8>, accepts_w8_options,
+    prefill_model<V41EP8>(PrefillSchedules::WithOverlap, fits_return_rows<V41EP8>, accepts_w8_options,
                           v41_ep8, kCuMask64Or72, v41_ep8_variant),
-    prefill_model<V41EP4>(PrefillTiles::LinearAndMatrix, fits_return_rows<V41EP4>, accepts_w8_options, v41_ep4),
-    prefill_model<E192EP4>(PrefillTiles::LinearAndMatrix, fits_return_rows<E192EP4>, accepts_w8_options, v41_ep4),
-    prefill_model<DSparkEP8>(PrefillTiles::LinearAndMatrix, standard_capacity, accepts_w8_options, dspark_ep8),
-    prefill_model<V42EP8>(PrefillTiles::LinearOnly, standard_capacity, accepts_w8_options, v42_ep8),
+    prefill_model<V41EP4>(PrefillSchedules::WithOverlap, fits_return_rows<V41EP4>, accepts_w8_options, v41_ep4),
+    prefill_model<E192EP4>(PrefillSchedules::WithOverlap, fits_return_rows<E192EP4>, accepts_w8_options, v41_ep4),
+    prefill_model<DSparkEP8>(PrefillSchedules::WithOverlap, standard_capacity, accepts_w8_options, dspark_ep8),
+    prefill_model<V42EP8>(PrefillSchedules::StandardOnly, standard_capacity, accepts_w8_options, v42_ep8),
 };
 
 constexpr const PrefillModel* find_prefill_model(int topk, int hidden, int ih, int epr, int ranks) {

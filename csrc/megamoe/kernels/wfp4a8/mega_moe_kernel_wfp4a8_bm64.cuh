@@ -40,8 +40,9 @@ struct GenericPrefillInput {
     bool matrix_input;
 };
 
+struct K8Input {};
 template <typename Problem>
-using PrefillInput = std::conditional_t<Problem::kTopK == 0, GenericPrefillInput, bool>;
+using PrefillInput = std::conditional_t<Problem::kTopK == 0, GenericPrefillInput, K8Input>;
 
 // As in Decode, Problem describes the model and Tile describes the specialization.
 // The second launch bound is a compiler hint, independent of the runtime grid.
@@ -73,7 +74,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     using Lds = GemmLdsLayout<Problem, Tile, Traits>;
     constexpr bool kDynamic = Traits::kDynamic;
     constexpr bool kPairM = Traits::kPairM;
-    constexpr bool kMatrix = Traits::kMatrix;
+    constexpr bool kWideRows = Traits::kWideRows;
     constexpr bool kFoldRows = Traits::kFoldRows;
     constexpr bool kFastM144 = Traits::kFastM144;
     constexpr bool kUseCache = Traits::kUseCache;
@@ -81,13 +82,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     constexpr bool kWatchdog = DG_W4A8_WATCHDOG != 0;
 
     Wfp4a8PrefillShape shape{Problem::kTopK, Problem::kHidden, Problem::kIH};
-    bool matrix_input = false;
-    if constexpr (kDynamic) {
-        shape = input.shape;
-        matrix_input = input.matrix_input;
-    } else {
-        matrix_input = input;
-    }
+    if constexpr (kDynamic) shape = input.shape;
     const uint32_t kNumTopk = shape.topk;
     const uint32_t kHidden = shape.hidden;
     const uint32_t kIntermediateHidden = shape.ih;
@@ -97,7 +92,6 @@ void mega_moe_wfp4a8_kernel_bm64(
     constexpr uint32_t kNumTotalWarps     = Tile::kTotalWarps;
     constexpr uint32_t kNumThreads        = Tile::kNumThreads;
     constexpr uint32_t kL1NGroup          = Tile::kL1NGroup;
-    constexpr PrefillVariant kVariant     = Tile::kVariant;
     constexpr auto kCombine               = Tile::kCombineType;
     constexpr bool kFastFp4Activation     = Tile::kFastFp4Activation;
 
@@ -137,7 +131,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     uint32_t* watchdog = nullptr;
     if constexpr (kWatchdog) {
         HCUMegaMoeWorkspace wd_layout(workspace_base, num_ranks,
-            num_experts_per_rank * num_ranks, num_max_tokens_per_rank, kNumTopk, Problem::kNR);
+            num_experts_per_rank * num_ranks, num_max_tokens_per_rank, kNumTopk);
         watchdog = wd_layout.get_watchdog_ptr();
     }
     watchdog_mark<kWatchdog>(watchdog, 1, BLOCK_M);
@@ -153,7 +147,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     if (thread_idx == 0) {
         new (&workspace) HCUMegaMoeWorkspace(workspace_base, num_ranks,
                                               static_cast<uint32_t>(num_experts_per_rank) * num_ranks,
-                                              num_max_tokens_per_rank, kNumTopk, Problem::kNR);
+                                              num_max_tokens_per_rank, kNumTopk);
         smem_uniform.num_experts = static_cast<uint32_t>(num_experts_per_rank) * static_cast<uint32_t>(num_ranks);
         workspace.slot = (mailbox->device_epoch - 1) & 1u;
         smem_uniform.experts_per_lane = (static_cast<uint32_t>(num_experts_per_rank) + 63) / 64;
@@ -171,7 +165,7 @@ void mega_moe_wfp4a8_kernel_bm64(
         slices = slice_sym_buffers(workspace_base, local_buffer, num_ranks,
                                     static_cast<uint32_t>(num_experts_per_rank) * num_ranks,
                                     num_max_tokens_per_rank, kNumTopk,
-                                    kHidden, kIntermediateHidden, workspace.slot, Problem::kNR);
+                                    kHidden, kIntermediateHidden, workspace.slot);
         sym.peer_buffer_ptrs = get_peer_buffer_ptrs(sym_buffer);
         sym.rank_idx = rank_idx;
         sym.num_ranks = num_ranks;
@@ -253,7 +247,7 @@ void mega_moe_wfp4a8_kernel_bm64(
         2 * Problem::kIH, Problem::kHidden,
         Problem::kHidden, Problem::kIH,
         kW4A8ExpertsPerLaneCap, kL1NGroup, kShareSchedulerTables, Traits::kPairedMBlocks,
-        /*kL2LargeMFirst=*/kPairM && !Traits::kUseM80 && !kMatrix,
+        /*kL2LargeMFirst=*/false,
         kFoldRows, kFastM144>;
     watchdog_mark<kWatchdog>(watchdog, 4);
     const uint32_t scheduler_table_idx = kShareSchedulerTables ? 0 : warp_idx;
@@ -440,10 +434,9 @@ void mega_moe_wfp4a8_kernel_bm64(
     // L2 reads it after all L1 panels for the folded tile are ready.
     using ReturnRow = uint32_t;
     auto return_rows = [&]() {
-        // Reuse the BF16 staging buffer (9216 bytes per pool row).
-        // Skip the 48 FP32 expert peaks and padding. Index by physical
-        // row so that Pull and L2 agree across per-expert padding.
-        const auto raw = reinterpret_cast<uintptr_t>(slices.l1_output_buffer.base) + 256u;
+        // Reserve all local FP32 peak scales before the physical row table.
+        const auto raw = reinterpret_cast<uintptr_t>(slices.l1_output_buffer.base)
+                       + kPrefillMaxEPR * sizeof(float);
         return reinterpret_cast<ReturnRow*>((raw + 7u) & ~uintptr_t(7));
     };
     auto store_return_row = [&](uint32_t pool, uint32_t rank, uint32_t token,
@@ -460,9 +453,9 @@ void mega_moe_wfp4a8_kernel_bm64(
                   "token pull iters must cover kHidden");
     auto run_pull = [&](uint32_t expert_begin, uint32_t expert_end, uint32_t* pull_next) {
         // Pull uses the same workspace slot and metadata bases on every ticket.
-        const uint32_t* idx_base = kMatrix ?
+        const uint32_t* idx_base = kWideRows ?
             w4a8_uniform_ptr(workspace.get_src_token_topk_idx_ptr()) : nullptr;
-        auto* meta_base = kMatrix ? w4a8_uniform_ptr(workspace.get_token_src_metadata_ptr()) : nullptr;
+        auto* meta_base = kWideRows ? w4a8_uniform_ptr(workspace.get_token_src_metadata_ptr()) : nullptr;
         const uint32_t idx_stride = workspace.num_max_recv_tokens_per_expert;
         int      cached_expert_idx = -1;
         uint32_t stored_rank_count[kMaxRanksPerLane] = {};
@@ -470,7 +463,7 @@ void mega_moe_wfp4a8_kernel_bm64(
         // The single-row path defers stores until the next index load
         // and flushes the last pending row at the end of each segment.
         bool     has_pending = false;
-        constexpr bool matrix_pull = kPairM && wfp4a8::w8::kMatrixLayout<kVariant, false>;
+        constexpr bool matrix_pull = kWideRows && w8::kMlsL1;
         // V4.1 claims two rows per wave and copies both in K8 order.
         // The runtime flag can also pair copies without pairing claims.
         constexpr bool kPairClaim = kFastM144 && matrix_pull;
@@ -576,22 +569,20 @@ void mega_moe_wfp4a8_kernel_bm64(
 
         auto store_pending = [&]() {
             if (!has_pending) return;
-            // Keep K8 order through Pull for FP8 matrix inputs. Short tails
-            // gather the two halves in read_a. Other paths still convert
+            // Quantized L1 reads K8 directly, including short blocks which
+            // gather the two halves in read_a. BF16 still converts
             // when the source and destination column layouts differ.
-            const bool source_matrix = kCombine != CombineType::Bf16 ? matrix_pull : (kHidden == 5120 && matrix_input);
-            if ((kCombine == CombineType::Bf16 || !matrix_pull) && pending_matrix != source_matrix) {
+            if (kCombine == CombineType::Bf16 && !pending_matrix) {
                 using pair_t = __attribute__((__vector_size__(8))) int32_t;
                 auto* row = reinterpret_cast<pair_t*>(
                     slices.l1_token_buffer.get_data_buffer<uint8_t>(pend_pool_token));
                 #pragma unroll
                 for (uint32_t k = 0; k < kPullIters; ++k) {
                     const uint32_t j = lane + k * kWarpSize;
-                    const uint32_t dst = (j / 4) * 8 +
-                        (source_matrix ? (((j & 1) << 2) + ((j & 2) >> 1)) : (j & 3));
+                    const uint32_t dst = (j / 4) * 8 + ((j & 1) << 2) + ((j & 2) >> 1);
                     const auto v = pend_buf[k];
                     __builtin_nontemporal_store(pair_t{v[0], v[1]}, row + dst);
-                    __builtin_nontemporal_store(pair_t{v[2], v[3]}, row + dst + (source_matrix ? 2 : 4));
+                    __builtin_nontemporal_store(pair_t{v[2], v[3]}, row + dst + 2);
                 }
             } else {
                 #pragma unroll
@@ -606,7 +597,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                     store_return_row(pend_pool_token, pend_rank, pend_src_token,
                                      pend_topk);
                 } else {
-                    auto* meta = (kMatrix ? meta_base + pend_pool_token : workspace.get_token_src_metadata_ptr(pend_pool_token));
+                    auto* meta = (kWideRows ? meta_base + pend_pool_token : workspace.get_token_src_metadata_ptr(pend_pool_token));
                     meta->rank_idx = pend_rank;
                     meta->token_idx = pend_src_token;
                     meta->topk_idx = pend_topk;
@@ -655,7 +646,7 @@ void mega_moe_wfp4a8_kernel_bm64(
 
             // Rotate among the source ranks still holding rows for this expert.
             // Short ranks drop out once their last round is complete.
-            const bool ep8_rr = kMatrix && num_ranks == 8;
+            const bool ep8_rr = kWideRows && num_ranks == 8;
             // For these rounds all eight ranks still have a token.
             if (ep8_rr && __ballot(stored_rank_count[0] > (token_idx_in_expert >> 3)) == 0xffull) {
                 current_rank_in_expert_idx = token_idx_in_expert & 7u;
@@ -728,7 +719,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                 }
             }
 
-            const uint32_t src_token_topk_idx = kMatrix ?
+            const uint32_t src_token_topk_idx = kWideRows ?
                 idx_base[static_cast<uint64_t>(cur_expert) * num_ranks * idx_stride +
                          current_rank_in_expert_idx * idx_stride + token_idx_in_rank] :
                 *workspace.get_src_token_topk_idx_ptr(
@@ -743,7 +734,7 @@ void mega_moe_wfp4a8_kernel_bm64(
                 const int64_t delta = peer_delta_of(rank);
                 const auto* src = slices.input_token_buffer.get_data_buffer<uint8_t>(src_token_idx) + delta;
                 auto* dst = slices.l1_token_buffer.get_data_buffer<vec4i>(pool_token_idx);
-                if (matrix_input) {
+                if (input.matrix_input) {
                     // Undo the producer's K8 permutation before the generic GEMM.
                     auto* linear = reinterpret_cast<uint2*>(dst);
                     for (uint32_t col = lane * 8; col < kHidden; col += kWarpSize * 8)
@@ -887,7 +878,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     // Logical CTA 0 is admitted and can drain both Pull and L1 by itself.
     const uint32_t half_grid = num_ctas / 2u;
     const bool front_worker = block_id < half_grid && (block_id & 1u) == 0;
-    const bool split_roles = kMatrix && !kWatchdog && num_ranks == 8 &&
+    const bool split_roles = kWideRows && !kWatchdog && num_ranks == 8 &&
         num_tokens == num_max_tokens_per_rank &&
         (num_tokens == 2048 || num_tokens == 4096 || num_tokens == 8192) &&
         (num_ctas % 2u == 0) && pull_ctas_u != 0 && pull_ctas_u < half_grid;
@@ -1009,7 +1000,7 @@ void mega_moe_wfp4a8_kernel_bm64(
         if constexpr (kUseCache) {
             // Wave 4 starts at byte 0 of the cached tile. Assembly adds wave * 4096.
             if (valid_m >= wfp4a8::w8::kCacheMinRows && threadIdx.x >= 256)
-                matrixB += uint64_t(Problem::kEPR) * L1_SHAPE_N * L1_SHAPE_K / 2 - 16384;
+                matrixB += uint64_t(num_experts_per_rank) * L1_SHAPE_N * L1_SHAPE_K / 2 - 16384;
         }
         const float* matrixA_scale = slices.l1_sf_buffer.get_data_buffer<float>(m_idx);
         const float* matrixB_scale = l1_weights_scale + expert_idx * L1_SHAPE_N
@@ -1114,7 +1105,7 @@ void mega_moe_wfp4a8_kernel_bm64(
             __syncthreads();
             if (smem_l1_take == 0u) break;
             const bool enter_l2 = allow_early_l2 &&
-                (kCombine != CombineType::Bf16 && kMatrix
+                (kCombine != CombineType::Bf16 && kWideRows
                     ? smem_l1_ticket * 100u >= smem_l1_total * kSwitchPercent
                     : smem_l1_ticket >= smem_l1_total / 2u);
             uint32_t expert_idx = 0, m_blk = 0, n_grp = 0;
@@ -1142,10 +1133,10 @@ void mega_moe_wfp4a8_kernel_bm64(
 
     // Each L2 tile waits for its own L1 completion masks.
     // =====================================================================
-    // MatrixOverlap divides the output into two N segments.
+    // Overlap divides the output into two N segments.
     // Each wave combines one 512-column panel at a time in the original
     // TopK order, with FP32 accumulation and a single BF16 conversion.
-    constexpr bool kOverlap = kVariant == PrefillVariant::MatrixOverlap && (DG_W4A8_RUNTIME_OPT & 64) == 0;
+    constexpr bool kOverlap = Tile::kOverlapCombine && (DG_W4A8_RUNTIME_OPT & 64) == 0;
     constexpr uint32_t kFrontN = kFastM144 ? 8 : 7;
     // Keep more CTAs on the final two L2 panels. Once their tickets
     // run out, they can drain any published front work before the barrier.
@@ -1245,7 +1236,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     auto combine_pairs = [&](uint32_t token, const float* weights, int4* dst,
                              uint32_t begin, uint32_t end, uint32_t local_lane) {
         uint32_t j = begin;
-        if constexpr (kCombine != CombineType::Bf16 && (kMatrix || Traits::kV42Shape)) {
+        if constexpr (kCombine != CombineType::Bf16 && (kWideRows || Traits::kV42Shape)) {
             using Words = uint32_t __attribute__((ext_vector_type(4)));
             auto read_pair = [&](uint32_t k, uint32_t index) -> Words {
                 if constexpr (kFastM144) {
@@ -1394,7 +1385,7 @@ void mega_moe_wfp4a8_kernel_bm64(
             // reads for other panels over waves 3..5 instead of 0..2.
             if constexpr (kFastM144)
                 meta_row -= n_blk == 0 ? 0u : 3u * kWarpSize;
-            if constexpr (kMatrix)
+            if constexpr (kWideRows)
                 asm volatile("" : "+v"(meta_row) :: "memory");
             if (meta_row < valid_m) {
                 if constexpr (kDynamic && kCombine != CombineType::Bf16) {
@@ -1427,7 +1418,7 @@ void mega_moe_wfp4a8_kernel_bm64(
             if constexpr (kUseCache) {
                 // Wave 4 starts at byte 0 of the cached tile. Assembly adds wave * 4096.
                 if (valid_m >= wfp4a8::w8::kCacheMinRows && threadIdx.x >= 256)
-                    matrixB += uint64_t(Problem::kEPR) * L2_SHAPE_N * L2_SHAPE_K / 2 - 16384;
+                    matrixB += uint64_t(num_experts_per_rank) * L2_SHAPE_N * L2_SHAPE_K / 2 - 16384;
             }
             const float* matrixA_scale = slices.l2_sf_buffer.get_data_buffer<float>(m_idx);
             const auto scale_offset = kDynamic ? uint64_t(expert_idx) * L2_SHAPE_N : expert_idx * L2_SHAPE_N;
@@ -1488,7 +1479,7 @@ void mega_moe_wfp4a8_kernel_bm64(
 
             // For the overlap variant the ticket-loop barrier below already
             // protects LDS descriptors until all waves finish direct scatter.
-            if constexpr (kVariant != PrefillVariant::MatrixOverlap)
+            if constexpr (!kOverlap)
                 __syncthreads();
         };
         // CTAs claim all L2 tiles from the global ticket.
@@ -1501,7 +1492,7 @@ void mega_moe_wfp4a8_kernel_bm64(
         // Alternate LDS slots so the next ticket can be written while
         // another wave still reads this one. The next claim barrier
         // separates the last read from reuse two iterations later.
-        constexpr bool kRotateDown = kFastM144 && kVariant == PrefillVariant::MatrixOverlap;
+        constexpr bool kRotateDown = kFastM144 && kOverlap;
         __shared__ uint32_t smem_tickets[2];
         if (warp_idx == 0) {
             const uint32_t total = scheduler.l2_preempt_tile_count(0);
@@ -1565,14 +1556,14 @@ void mega_moe_wfp4a8_kernel_bm64(
             // Ranks that receive no tiles still publish their empty segment.
             if (first_count == 0 && logical_id == 0) publish_front();
         }
-        uint32_t* ticket_ptr = kMatrix ? nullptr : control.l2_ticket;
+        uint32_t* ticket_ptr = kWideRows ? nullptr : control.l2_ticket;
         uint32_t completed = 0;
         uint32_t bank = 0;
         while (true) {
             // One ticket per CTA; only warp 0 lane 0 may atomicAdd.
             if (warp_idx == 0 && lane == 0) {
                 // Reload the pointer from LDS at claim time on the high-register path.
-                if constexpr (kMatrix)
+                if constexpr (kWideRows)
                     ticket_ptr = static_cast<const volatile ControlPointers&>(control).l2_ticket;
                 const uint32_t ticket = __hip_atomic_fetch_add(
                     ticket_ptr, 1u, kFastM144 ? __ATOMIC_RELAXED : __ATOMIC_RELEASE,

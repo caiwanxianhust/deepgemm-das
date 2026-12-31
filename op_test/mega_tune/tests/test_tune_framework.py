@@ -100,7 +100,7 @@ E, EP, TK, H, IH = 384, 8, 6, 5120, 2304
 
 
 def _prefill_id(bucket, fmt="fp8"):
-    variant = {512: "m80", 1024: "matrix", 8192: "overlap"}[bucket]
+    variant = {1024: "matrix", 8192: "overlap"}[bucket]
     return f"wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_{variant}_{fmt}"
 
 
@@ -110,11 +110,11 @@ def _prefill_dispatcher(root, cap=1024, bucket=1024, fmt="fp8"):
         contract=contract, arch=ARCH, num_cus=64,
         num_experts=E, num_ranks=EP, num_topk=TK, hidden=H, intermediate_hidden=IH,
         num_max_tokens_per_rank=cap, pool_tokens=0, ring_pool_tokens=0, input_bucket=bucket,
-        input_layout="linear" if bucket == 512 else "k8", return_format=fmt,
+        input_layout="k8", return_format=fmt,
         kernel_metas={
             _prefill_id(b, dtype): dict(handle=i, bm=64, ctas_per_cu=2,
-                                        input_layout="linear" if b == 512 else "k8", return_format=dtype)
-            for i, (b, dtype) in enumerate(itertools.product((512, 1024, 8192), ("fp8", "int8", "bf16")))
+                                        input_layout="k8", return_format=dtype)
+            for i, (b, dtype) in enumerate(itertools.product((1024, 8192), ("fp8", "int8", "bf16")))
         },
         build_launch_config=lambda mode, launch, layout: (mode, launch, layout),
         config_root=root,
@@ -390,7 +390,7 @@ class TestTuneFramework(unittest.TestCase):
     def test_prefill_exact_capacity_tables(self):
         rows = []
         launch = dict(num_dispatch_ctas=4, prepull_experts=0, pull_ctas=0)
-        for cap, bucket in ((256, 512), (1024, 1024), (8192, 8192)):
+        for cap, bucket in ((256, 1024), (1024, 1024), (8192, 8192)):
             ctx = dict(num_cus=64, capacity=cap, input_bucket=bucket, buffer_layout=WFP4A8_PREFILL,
                        return_format="fp8", l1_ngroup=1)
             rows.append(_make_row(256, "__cpp_heuristic__", 1., **ctx))
@@ -401,7 +401,7 @@ class TestTuneFramework(unittest.TestCase):
             _write_csv(csv_path, rows)
             paths = aggregate_csv(csv_path, root)
             self.assertEqual(len(paths), 3)
-            for cap, bucket in ((256, 512), (1024, 1024), (8192, 8192)):
+            for cap, bucket in ((256, 1024), (1024, 1024), (8192, 8192)):
                 disp = _prefill_dispatcher(root, cap, bucket)
                 self.assertEqual(disp.select(256).kernel_id, _prefill_id(bucket))
                 self.assertEqual(disp.select(256).launch, launch)
@@ -436,7 +436,7 @@ class TestTuneFramework(unittest.TestCase):
             doc["meta"]["num_cus"] = 72
             path.write_text(json.dumps(doc))
             self.assertEqual(_prefill_dispatcher(root).select(256).kernel_handle, -1)
-            _write_csv(csv_path, rows + [dict(rows[-1], input_bucket=512)])
+            _write_csv(csv_path, rows + [dict(rows[-1], input_bucket=1024)])
             with self.assertRaisesRegex(ValueError, "Conflicting input buckets"):
                 aggregate_csv(csv_path, root)
 
@@ -492,20 +492,20 @@ class TestTuneFramework(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             csv_path = root / "raw.csv"
-            ctx = dict(buffer_layout=WFP4A8_PREFILL, capacity=512, input_bucket=512,
+            ctx = dict(buffer_layout=WFP4A8_PREFILL, capacity=512, input_bucket=1024,
                        return_format="fp8", l1_ngroup=1)
             baseline = _make_row(256, "__cpp_heuristic__", 1., **ctx)
-            winner = _make_row(256, _prefill_id(512), .9, **ctx)
-            for variant in ("b512", "unknown", "matrix"):
-                invalid = _prefill_id(512).replace("m80", variant)
+            winner = _make_row(256, _prefill_id(1024), .9, **ctx)
+            for variant in ("b512", "unknown", "m80"):
+                invalid = _prefill_id(1024).replace("matrix", variant)
                 _write_csv(csv_path, [baseline, dict(winner, kernel_id=invalid)])
                 with self.assertRaisesRegex(ValueError, "Prefill kernel"):
                     aggregate_csv(csv_path, root)
             _write_csv(csv_path, [baseline, winner])
-            manifest = {"input_layout": "linear", "kernel_ids": [_prefill_id(512)]}
+            manifest = {"input_layout": "k8", "kernel_ids": [_prefill_id(1024)]}
             csv_path.with_suffix(".meta.json").write_text(json.dumps({"prefill_cases": {"test_case": manifest}}))
             table, = aggregate_csv(csv_path, root)
-            self.assertEqual(json.loads(table.read_text())["meta"]["input_layout"], "linear")
+            self.assertEqual(json.loads(table.read_text())["meta"]["input_layout"], "k8")
             manifest["kernel_ids"] = []
             csv_path.with_suffix(".meta.json").write_text(json.dumps({"prefill_cases": {"test_case": manifest}}))
             with self.assertRaisesRegex(ValueError, "Prefill kernel"):
@@ -578,11 +578,11 @@ class TestTuneFramework(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "raw.csv"
             common = dict(buffer_layout=WFP4A8_PREFILL, extension_sha256="1234")
-            small = dict(capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1)
+            small = dict(capacity=256, input_bucket=1024, return_format="fp8", l1_ngroup=1)
             large = dict(small, capacity=8192, input_bucket=8192)
             _validate_or_write_run_meta(path, common, False, False, 0, "small", small)
             case = dict(name="small", num_experts=E, num_topk=TK, num_ranks=EP, hidden=H, intermediate_hidden=IH)
-            hb = dict(small, tokens=256, kernel_id=_prefill_id(512), arch=ARCH, num_cus=64)
+            hb = dict(small, tokens=256, kernel_id=_prefill_id(1024), arch=ARCH, num_cus=64)
             _append_hang_row(path, case, dict(common, quant_mode="wfp4a8"), hb)
             _validate_or_write_run_meta(path, common, False, False, 0, "large", large)
             _validate_or_write_run_meta(path, common, True, False, 0, "small", small)
@@ -606,8 +606,8 @@ class TestTuneFramework(unittest.TestCase):
 
         torch.distributed.all_reduce.side_effect = reduce_finite
         runner = Mock()
-        point = dict(case_name="small", kernel_id=_prefill_id(512), tokens=256,
-                     launch_json='{"num_dispatch_ctas":4}', capacity=256, input_bucket=512)
+        point = dict(case_name="small", kernel_id=_prefill_id(1024), tokens=256,
+                     launch_json='{"num_dispatch_ctas":4}', capacity=256, input_bucket=1024)
         with tempfile.TemporaryDirectory() as td, patch.dict(sys.modules, {
             "torch": torch, "torch.distributed": torch.distributed,
         }):
@@ -996,16 +996,16 @@ class TestTuneFramework(unittest.TestCase):
                 TK, H, IH, E // EP, EP, NUM_CUS,
             )
             formats = ("fp8", "int8", "bf16")
-            for bucket, fmt in itertools.product((512, 1024, 8192), formats):
+            for bucket, fmt in itertools.product((1024, 8192), formats):
                 kid = _prefill_id(bucket, fmt)
-                self.assertEqual(prefill[kid]["input_layout"], "linear" if bucket == 512 else "k8")
+                self.assertEqual(prefill[kid]["input_layout"], "k8")
                 self.assertEqual(prefill[kid]["return_format"], fmt)
                 self.assertEqual(prefill[kid]["spec_hash"], _cg_mod.hash_kernel_id(kid))
 
             # A kernel ID describes a tile, so verify the complete problem key too.
             handles = set()
-            for shape, count in (((6, 5120, 2304, 48, 8), 9), ((6, 5120, 2304, 96, 4), 9),
-                                 ((6, 5120, 2304, 48, 4), 9), ((3, 5120, 2304, 48, 8), 9),
+            for shape, count in (((6, 5120, 2304, 48, 8), 6), ((6, 5120, 2304, 96, 4), 6),
+                                 ((6, 5120, 2304, 48, 4), 6), ((3, 5120, 2304, 48, 8), 6),
                                  ((8, 6144, 2048, 32, 8), 3), ((4, 4096, 2048, 32, 8), 12)):
                 metas = _C.list_mega_moe_kernels(
                     "fp8_e4m3", "fp4_e2m1_packed", "hipc_n32_tile256_bf8", WFP4A8_PREFILL,
@@ -1017,7 +1017,7 @@ class TestTuneFramework(unittest.TestCase):
                     self.assertEqual(key, (0,) * 5 if count == 12 else shape)
                     self.assertEqual(m["spec_hash"], _cg_mod.hash_kernel_id(kid))
                     handles.add(m["handle"])
-            self.assertEqual(len(handles), 51)
+            self.assertEqual(len(handles), 39)
             _C.build_mega_moe_launch_config("wfp4a8", dict(prepull_experts=0, pull_ctas=0), WFP4A8_PREFILL)
             with self.assertRaises(RuntimeError):
                 _C.build_mega_moe_launch_config("wfp4a8", dict(prepull_experts=3), WFP4A8_PREFILL)
@@ -1033,7 +1033,7 @@ class TestTuneFramework(unittest.TestCase):
 
         import torch
         buf = Mock(mode="wfp4a8", wfp4a8_decode=False, dispatcher=None, _wfp4a8_bucket=0,
-                   _wfp4a8_layout="linear", _wfp4a8_rows=0, combine_dtype=None, hidden=H,
+                   _wfp4a8_layout="k8", _wfp4a8_rows=0, combine_dtype=None, hidden=H,
                    intermediate_hidden=IH, num_topk=TK, num_experts=E)
         weight = torch.empty((1, 1, IH // 2, 1, 1), dtype=torch.int8)
         args = (torch.empty((0, H)), (weight, 1), (weight, 1), buf)
@@ -1046,7 +1046,7 @@ class TestTuneFramework(unittest.TestCase):
                 launch(*args, **kwargs)
                 native.assert_called_once()
                 launch(*args, tactic=MoeTactic(kernel_id=""), **kwargs)
-                self.assertEqual(native.call_args.args[-3:-1], ("linear", -1))
+                self.assertEqual(native.call_args.args[-3:-1], ("k8", -1))
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable")
     def test_worker_rank_consistency(self):
@@ -1252,7 +1252,7 @@ class TestTuneFramework(unittest.TestCase):
             cfg_root = td / "configs"
             rep_md = td / "report.md"
             k_dec = "wfp4a8_decode.m16k128_n512x256_w8_s2_c2"
-            k_pre = _prefill_id(512)
+            k_pre = _prefill_id(1024)
             with csv_p.open("w", encoding="utf-8", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
                 w.writeheader()
@@ -1282,7 +1282,7 @@ class TestTuneFramework(unittest.TestCase):
                             "kernel_id": kid, "launch_json": "{}", "stage": 1, "status": "OK",
                             "cos_sim": 0.9999, "rel_l2": 0.005, "med_balanced_ms": sc, "med_skew_ms": sc,
                             "score_ms": sc, "num_regs": 170, "spill_bytes": 0, "max_occ_per_cu": 2,
-                            "capacity": cap, "input_bucket": 512, "return_format": "fp8", "l1_ngroup": 1,
+                            "capacity": cap, "input_bucket": 1024, "return_format": "fp8", "l1_ngroup": 1,
                         })
             aggregate_csv(csv_p, cfg_root, require_baseline=True, report_path=rep_md)
             pol_path = cfg_root / ARCH / "wfp4a8" / "ipc" / f"init_policy_CU{NUM_CUS}.json"
@@ -1413,8 +1413,8 @@ class TestTuneFramework(unittest.TestCase):
                 _make_row(64, "__cpp_heuristic__", 0.50, bal_cv=0.01, skew_cv=0.01, includes_preprocess=1),
                 _make_row(64, "wfp4a8_decode.m64k128_n512x512_w8_s2_c2", 0.45, bal_cv=0.12, skew_cv=0.02, includes_preprocess=1),
                 dict(
-                    _make_row(64, _prefill_id(512), 0.40, buffer_layout=WFP4A8_PREFILL,
-                              capacity=64, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    _make_row(64, _prefill_id(1024), 0.40, buffer_layout=WFP4A8_PREFILL,
+                              capacity=64, input_bucket=1024, return_format="fp8", l1_ngroup=1),
                     bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
                 ),
                 dict(
@@ -1425,24 +1425,24 @@ class TestTuneFramework(unittest.TestCase):
                 ),
                 dict(
                     _make_row(256, "__cpp_heuristic__", 0.70, buffer_layout=WFP4A8_PREFILL,
-                              capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                              capacity=256, input_bucket=1024, return_format="fp8", l1_ngroup=1),
                     bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
                 ),
                 dict(
-                    _make_row(256, _prefill_id(512), 0.58, buffer_layout=WFP4A8_PREFILL,
-                              capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    _make_row(256, _prefill_id(1024), 0.58, buffer_layout=WFP4A8_PREFILL,
+                              capacity=256, input_bucket=1024, return_format="fp8", l1_ngroup=1),
                     bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
                 ),
                 # Malformed prefill row (capacity not multiple of 64)
                 dict(
-                    _make_row(256, _prefill_id(512), 0.50, buffer_layout=WFP4A8_PREFILL,
-                              capacity=100, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    _make_row(256, _prefill_id(1024), 0.50, buffer_layout=WFP4A8_PREFILL,
+                              capacity=100, input_bucket=1024, return_format="fp8", l1_ngroup=1),
                     bal_cv=0.01, skew_cv=0.01, includes_preprocess=0,
                 ),
                 # Missing required expected_tokens_per_expert field
                 dict(
-                    _make_row(256, _prefill_id(512), 0.50, buffer_layout=WFP4A8_PREFILL,
-                              capacity=256, input_bucket=512, return_format="fp8", l1_ngroup=1),
+                    _make_row(256, _prefill_id(1024), 0.50, buffer_layout=WFP4A8_PREFILL,
+                              capacity=256, input_bucket=1024, return_format="fp8", l1_ngroup=1),
                     expected_tokens_per_expert="",
                 ),
             ]

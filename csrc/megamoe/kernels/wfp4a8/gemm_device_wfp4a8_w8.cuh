@@ -16,22 +16,30 @@ constexpr int kM80 = 80;
 // M80 and smaller kernels always read Packed8.
 constexpr int kCacheMinRows = kM80 + 1;
 
-// Only matrix tiles use K8 order. Producers and consumers must agree.
-template <PrefillVariant Variant, bool Down>
-constexpr bool kMatrixLayout =
+// The folded scheduler needs the nine-group scale table and the wide
+// GEMM implementations. Other shapes keep one BM64 plus a short tail.
+template <typename Problem>
+constexpr bool kWideRows = Problem::kHidden == 5120 && Problem::kIH == 2304;
+
 #if defined(__gfx938__)
-    uses_matrix(Variant) && (Down || (DG_W4A8_RUNTIME_OPT & 2) == 0);
+constexpr bool kMlsL1 = (DG_W4A8_RUNTIME_OPT & 2) == 0;
+constexpr bool kMlsL2 = true;
 #else
-    false;
+constexpr bool kMlsL1 = false;
+constexpr bool kMlsL2 = false;
 #endif
 
-// Only the merged M129..144 tile uses these entry points. Keep its
-// accumulator layout and G256 scale table independent of M128 lit/lts.
-template <PrefillVariant Variant, bool Down>
-constexpr bool kMlsNine = kMatrixLayout<Variant, Down>;
-constexpr int kNineSpan = 9;
-template <PrefillVariant Variant>
-constexpr bool kWideTen = kMlsNine<Variant, false> && kMlsNine<Variant, true>;
+// A fragment covers 16 rows. Loading, register layout and the K64 batch
+// are properties of this GEMM block, independent of Combine scheduling.
+template <int M16Tiles, bool Wide>
+struct GemmBlock {
+    static_assert(M16Tiles >= 1 && (M16Tiles <= 5 || (Wide && M16Tiles >= 8 && M16Tiles <= 10)));
+    static constexpr bool kLoadL1 = M16Tiles >= 8 && kMlsL1;
+    static constexpr bool kLoadL2 = M16Tiles >= 8 && kMlsL2;
+    static constexpr bool kLoadBoth = kLoadL1 && kLoadL2;
+    static constexpr int kBatch = Wide ? (M16Tiles <= 4 ? 2 : 1) : (M16Tiles <= 2 ? 4 : 2);
+    static constexpr int kRatioRows = M16Tiles == 10 ? 160 : Wide ? kMaxM : kM80;
+};
 
 // Materialize the lane index at the point of use so its VGPR need
 // not remain live throughout the K loop.
@@ -60,7 +68,7 @@ template <int Rows, typename Problem, typename Tile, bool kTuneV41>
 __device__ __forceinline__ void wfp4a8_w8_l2_prepare_scales(
     const float* input_scale, float* ratios, int valid_m, const float* peak=nullptr,
     const uint64_t* desc=nullptr, const float* route=nullptr) {
-    constexpr bool Prefill = uses_matrix(Tile::kVariant);
+    constexpr bool Prefill = w8::kWideRows<Problem>;
     using Layout = CombineLayout<Tile::kCombineType, Problem::kHidden>;
     constexpr int Groups = Problem::kIH / 256;
     const int tid = w8::local_thread<Prefill>();
@@ -369,7 +377,7 @@ __device__ __forceinline__ void rotate_nine(
     rotate_half<I, 0, Transposed>(a, b, c);
     if constexpr (I + Ahead < 9) {
         __builtin_amdgcn_sched_barrier(0);
-        wide_fragment<0, Bank*kNineSpan + I + Ahead>(slots[(I+Ahead)%Ring]);
+        wide_fragment<0, Bank*9 + I + Ahead>(slots[(I+Ahead)%Ring]);
         __builtin_amdgcn_sched_barrier(0);
     }
     rotate_half<I, 1, Transposed>(a, b, c);
@@ -495,7 +503,7 @@ __device__ __forceinline__ void accumulate_m144_lds(
     if constexpr (Fragment + 2 < StagedTiles) {
 #if defined(__gfx938__)
         if constexpr (Matrix9)
-            wide_fragment<0, Bank * kNineSpan + Fragment + 2>(ar);
+            wide_fragment<0, Bank * 9 + Fragment + 2>(ar);
         else
 #endif
             read_a_one<Bank, Fragment + 2, StagedTiles * 1024>(p, ar);
@@ -593,7 +601,6 @@ __device__ __forceinline__ void accumulate_m144_lds(
     " element:0x1 row:0x3 col:0x1 alt:0x0\n\t"
 
 #if defined(__FAST_MATH__) && defined(__gfx938__)
-template <PrefillVariant kVariant>
 __device__ __forceinline__ void gemm_ten_activated(
     const int8_t* input, const int8_t* weight, char* lds, int valid_m,
     const float* q_input, const float* q_weight, float q_cap,
@@ -601,12 +608,10 @@ __device__ __forceinline__ void gemm_ten_activated(
     constexpr int K=5120, FullN=4608, M16Tiles=10;
     constexpr bool Groupwise=false;
     static_assert(kWfp4a8Bf8Restore == 0x1p14f);
-    static_assert(kWideTen<kVariant>);
     static_assert(M16Tiles > 0 && M16Tiles <= 10);
     uint32_t local_tid = threadIdx.x;
-    if constexpr (uses_matrix(kVariant) && M16Tiles != 8)
-        asm volatile("" : "+v"(local_tid) :: "memory");
-    const uint32_t tid = uses_matrix(kVariant) ? local_tid & 511u : local_tid;
+    asm volatile("" : "+v"(local_tid) :: "memory");
+    const uint32_t tid = local_tid & 511u;
     const uint32_t lane = tid & 63u;
     const uint32_t row = lane & 15u;
     const uint32_t k_group = lane >> 4;
@@ -627,7 +632,7 @@ __device__ __forceinline__ void gemm_ten_activated(
         wave,
     };
 #if defined(__gfx938__)
-    if constexpr (M16Tiles == 10 && kWideTen<kVariant>) {
+    {
         static_assert(K == (Groupwise ? 2304 : 5120));
         static_assert(FullN == (Groupwise ? 5120 : 4608));
         const uint32_t w = static_cast<uint32_t>(wave);
@@ -2002,7 +2007,7 @@ __device__ __forceinline__ void gemm_ten_activated(
 // into alternating 10 KiB A banks. Wave 4 masks rows past valid_m.
 // Waves 0..3 use LDS masks, waves 4..7 use VALU or cached BF8. Both
 // groups must execute the same K64 barriers before reusing a bank.
-template <PrefillVariant kVariant, bool kCache>
+template <bool kCache>
 __device__ __forceinline__ void gemm_nine_activated(
     const int8_t* input, const int8_t* weight, char* lds, int valid_m,
     const float* q_input, const float* q_weight, float q_cap,
@@ -2010,12 +2015,10 @@ __device__ __forceinline__ void gemm_nine_activated(
     constexpr int K=5120, FullN=4608, M16Tiles=9;
     constexpr bool Groupwise=false;
     static_assert(kWfp4a8Bf8Restore == 0x1p14f);
-    static_assert(kWideTen<kVariant>);
     static_assert(M16Tiles > 0 && M16Tiles <= 10);
     uint32_t local_tid = threadIdx.x;
-    if constexpr (uses_matrix(kVariant) && M16Tiles != 8)
-        asm volatile("" : "+v"(local_tid) :: "memory");
-    const uint32_t tid = uses_matrix(kVariant) ? local_tid & 511u : local_tid;
+    asm volatile("" : "+v"(local_tid) :: "memory");
+    const uint32_t tid = local_tid & 511u;
     const uint32_t lane = tid & 63u;
     const uint32_t row = lane & 15u;
     const uint32_t k_group = lane >> 4;
@@ -2036,7 +2039,7 @@ __device__ __forceinline__ void gemm_nine_activated(
         wave,
     };
 #if defined(__gfx938__)
-    if constexpr (M16Tiles == 9 && kWideTen<kVariant>) {
+    {
         static_assert(K == (Groupwise ? 2304 : 5120));
         static_assert(FullN == (Groupwise ? 5120 : 4608));
         const uint32_t w = static_cast<uint32_t>(wave);
@@ -3232,25 +3235,26 @@ __device__ __forceinline__ void gemm_nine_activated(
     "s_waitcnt lgkmcnt(0)\n\t" \
     DG_W8_ROW(7, v[164:165], v[166:167], 144, FMT)
 
-template <int K, int FullN, int M16Tiles, bool Groupwise, typename Tile,
+template <typename Problem, int M16Tiles, bool Groupwise, CombineType kCombine,
           bool kTuneV41, bool kCache>
 __device__ __forceinline__ void gemm(
     const int8_t* input, const int8_t* weight, char* lds, int valid_m,
     const float* ratios, wfp4a8_acc_t (&c)[2][2 * M16Tiles]) {
-    constexpr PrefillVariant kVariant = Tile::kVariant;
-    // FP8 and INT8 share the same GEMM schedule and accumulator layout.
-    constexpr auto kCombine = Tile::kCombineType;
+    constexpr int K = Groupwise ? Problem::kIH : Problem::kHidden;
+    constexpr int FullN = Groupwise ? Problem::kHidden : 2 * Problem::kIH;
+    constexpr bool Wide = kWideRows<Problem>;
+    using Block = GemmBlock<M16Tiles, Wide>;
     static_assert(!kTuneV41 || kCombine != CombineType::Bf16);
     static_assert(M16Tiles > 0 && M16Tiles <= 10);
     uint32_t local_tid = threadIdx.x;
-    if constexpr (uses_matrix(kVariant) && M16Tiles != 8)
+    if constexpr (Wide && M16Tiles != 8)
         asm volatile("" : "+v"(local_tid) :: "memory");
-    const uint32_t tid = uses_matrix(kVariant) ? local_tid & 511u : local_tid;
+    const uint32_t tid = Wide ? local_tid & 511u : local_tid;
     const uint32_t lane = tid & 63u;
     const uint32_t row = lane & 15u;
     const uint32_t k_group = lane >> 4;
     const uint32_t a_row = tid >> 2;
-    constexpr bool kK8Tail = kCombine != CombineType::Bf16 && !Groupwise && M16Tiles <= 5 && kMatrixLayout<kVariant, false>;
+    constexpr bool kK8Tail = kCombine != CombineType::Bf16 && !Groupwise && M16Tiles <= 5 && kMlsL1;
     const uint32_t a_col = ((tid & 3u) ^ ((a_row >> 1) & (kK8Tail ? 1u : 3u))) << 4;
     const int wave = __builtin_amdgcn_readfirstlane(static_cast<int>(tid >> 6));
     const uint32_t lds_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(lds));
@@ -3300,7 +3304,7 @@ __device__ __forceinline__ void gemm(
     // M144 L2 runs 36 K64 steps in nine G256 groups. The two wave
     // groups rescale C at the same boundaries and share one CTA barrier
     // per K64, even though they unpack B with different instructions.
-    if constexpr (kTuneV41 && Groupwise && M16Tiles == 9 && kWideTen<kVariant>) {
+    if constexpr (kTuneV41 && Groupwise && M16Tiles == 9 && GemmBlock<M16Tiles, Wide>::kLoadBoth) {
         static_assert(K == 2304 && FullN == 5120);
         // Waves 0-4 stage A. Wave 4 masks the rows past valid_m in the last 32-row load.
         const uint32_t w = static_cast<uint32_t>(wave);
@@ -3734,7 +3738,7 @@ __device__ __forceinline__ void gemm(
         unpack_panel(8, panel8);
         return;
     }
-    if constexpr (M16Tiles == 10 && kWideTen<kVariant>) {
+    if constexpr (M16Tiles == 10 && GemmBlock<M16Tiles, Wide>::kLoadBoth) {
         static_assert(K == (Groupwise ? 2304 : 5120));
         static_assert(FullN == (Groupwise ? 5120 : 4608));
         const uint32_t w = static_cast<uint32_t>(wave);
@@ -4583,21 +4587,17 @@ __device__ __forceinline__ void gemm(
 
     // An M32 K64 stage needs 2 KiB. Up to eight such stages fit in the
     // same allocation as two M128 K64 stages.
-    constexpr bool kUseM80 = kVariant == PrefillVariant::LinearM80;
-    constexpr bool kMatrix9 = M16Tiles >= 9 && kMlsNine<kVariant, Groupwise>;
-    constexpr bool kNinthInLds = M16Tiles >= 9 && uses_matrix(kVariant);
-    // Two K64 steps fit per bank for prefill tails up to M64.
-    // The K-group rescale stays at each fourth step.
-    constexpr bool kShortTail = uses_matrix(kVariant) && M16Tiles <= 4;
-    constexpr int kBatch = kUseM80 ? (M16Tiles <= 2 ? 4 : 2) : (kShortTail ? 2 : 1);
+    constexpr bool kMatrix9 = M16Tiles >= 9 && (Groupwise ? Block::kLoadL2 : Block::kLoadL1);
+    constexpr bool kNinthInLds = M16Tiles >= 9;
+    constexpr int kBatch = Block::kBatch;
     constexpr int kStageBytes = M16Tiles == 10 ? 10240 : kNinthInLds ? kAStageBytesM144
         : (kBatch == 1 ? kAStageBytes : M16Tiles * 1024);
-    static_assert(!kShortTail || kBatch * kStageBytes <= kAStageBytes);
-    constexpr int kRatioRows = M16Tiles == 10 ? 160 : kUseM80 ? kM80 : kMaxM;
+    static_assert(!Wide || M16Tiles > 4 || kBatch * kStageBytes <= kAStageBytes);
+    constexpr int kRatioRows = Block::kRatioRows;
     static_assert(K % (64 * kBatch) == 0);
-    static_assert(!kUseM80 || 2 * kBatch * kStageBytes <= 4 * kM80 * 64);
+    static_assert(Wide || 2 * kBatch * kStageBytes <= 4 * kM80 * 64);
 #if defined(__gfx938__)
-    constexpr bool kMatrix = M16Tiles == 8 && kMatrixLayout<kVariant, Groupwise>;
+    constexpr bool kMatrix = M16Tiles == 8 && (Groupwise ? Block::kLoadL2 : Block::kLoadL1);
     vec4_uint ar{};
     uint32_t adst[2]{};
     if constexpr (kMatrix9) {
@@ -4727,7 +4727,7 @@ __device__ __forceinline__ void gemm(
     // use either pre-expanded BF8 weights or the generic M128 path.
     // Both paths must reach the same barrier at every K64 step.
     if constexpr (kTuneV41 && kMatrix && !Groupwise &&
-                  K == 5120 && FullN == 4608 && uses_matrix(kVariant)) {
+                  K == 5120 && FullN == 4608 && Wide) {
         if (__builtin_amdgcn_readfirstlane(valid_m) >= (kCache ? kCacheMinRows : 113) && wave < 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
@@ -4800,7 +4800,7 @@ __device__ __forceinline__ void gemm(
     }
 
     if constexpr (kTuneV41 && Groupwise && kMatrix &&
-                  K == 2304 && FullN == 5120 && uses_matrix(kVariant)) {
+                  K == 2304 && FullN == 5120 && Wide) {
         if (__builtin_amdgcn_readfirstlane(valid_m) >= (kCache ? kCacheMinRows : 113) && wave < 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
@@ -4913,7 +4913,7 @@ __device__ __forceinline__ void gemm(
     }
 
     if constexpr (kCache && kTuneV41 && kMatrix && !Groupwise &&
-                  K == 5120 && FullN == 4608 && uses_matrix(kVariant)) {
+                  K == 5120 && FullN == 4608 && Wide) {
         if (__builtin_amdgcn_readfirstlane(valid_m) >= kCacheMinRows && wave >= 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
@@ -4967,7 +4967,7 @@ __device__ __forceinline__ void gemm(
     }
 
     if constexpr (kCache && kTuneV41 && Groupwise && kMatrix &&
-                  K == 2304 && FullN == 5120 && uses_matrix(kVariant)) {
+                  K == 2304 && FullN == 5120 && Wide) {
         if (__builtin_amdgcn_readfirstlane(valid_m) >= kCacheMinRows && wave >= 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
@@ -5069,7 +5069,7 @@ __device__ __forceinline__ void gemm(
     // Match the M128 assembly schedule. A nonzero phase raises wave
     // priority at each K64 barrier and restores it after this many MMACs.
     // Seven M16 panels issue 56 MMACs, leaving panel 7 at normal priority.
-    constexpr int kPhase8 = (kTuneV41 && kMatrix && uses_matrix(kVariant))
+    constexpr int kPhase8 = (kTuneV41 && kMatrix && Wide)
         ? (Groupwise ? (K == 2304 && FullN == 5120 ? 56 : 0)
                      : (K == 5120 && FullN == 4608 ? 56 : 0)) : 0;
     load_a_group.template operator()<0>(0);
@@ -5078,7 +5078,7 @@ __device__ __forceinline__ void gemm(
         load_b<FullN, kAdjacent, kAutoLane>(p, slot, buffers[slot]);
     // In the large M128 kernel the compiler can reuse one zero vector for
     // the initial MMACs. Keep explicit paired clears for the other shapes.
-    if constexpr (kTuneV41 && M16Tiles <= 8 && !(kMatrix && kVariant == PrefillVariant::MatrixOverlap)) {
+    if constexpr (kTuneV41 && M16Tiles <= 8 && !kMatrix) {
         static_assert(sizeof(wfp4a8_acc_t) == 2 * sizeof(uint64_t));
         // Zero the generic accumulator pairs while the first K64 is in flight.
         #pragma unroll
@@ -5587,20 +5587,20 @@ __device__ __forceinline__ void gemm(
 #undef DG_W8_PAIRS1
 #undef DG_W8_PAIRS0
 
-template <int M16Tiles, bool FastActivation, PrefillVariant kVariant, int OutputStride,
+template <int M16Tiles, bool FastActivation, bool Wide, int OutputStride,
           bool kTuneV41>
 __device__ __forceinline__ void l1_quantize(
     const float* input_scale, const float* weight_scale, int valid_m,
     int8_t* output, float* output_scale, int group, char* lds,
     float activation_clamp, bool fast_math, wfp4a8_acc_t (&c)[2][2 * M16Tiles]) {
     constexpr int ScaleGroups = OutputStride / kHalfN;
-    const int tid = local_thread<uses_matrix(kVariant)>();
+    const int tid = local_thread<Wide>();
     const int lane = tid & 63;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6);
     const int column = wave * 32 + (lane >> 4) * 8;
 
 #if defined(__FAST_MATH__) && defined(__gfx938__)
-    constexpr bool kPaired = M16Tiles >= 8 && FastActivation && uses_matrix(kVariant);
+    constexpr bool kPaired = M16Tiles >= 8 && FastActivation && Wide;
 #else
     constexpr bool kPaired = false;
 #endif
@@ -5617,7 +5617,7 @@ __device__ __forceinline__ void l1_quantize(
     }
     float lane_peak[M16Tiles];
     auto* wave_max = reinterpret_cast<float*>(lds);
-    if constexpr (kPaired && M16Tiles >= 9 && kWideTen<kVariant>) {
+    if constexpr (kPaired && M16Tiles >= 9 && GemmBlock<M16Tiles, Wide>::kLoadBoth) {
         #pragma unroll
         for (int mi = 0; mi < M16Tiles; ++mi) {
             float amax = 0.f;
@@ -5690,17 +5690,10 @@ __device__ __forceinline__ void l1_quantize(
                           "+v"(up_pairs[1][0]), "+v"(up_pairs[1][1]));
     }
     // Keep per-row addresses out of the preceding GEMM's live registers.
-    int activation_row_id;
-    if constexpr (kVariant == PrefillVariant::MatrixOverlap) {
-        // Delay the lane itself so the compiler still sees the 0..15 bound
-        // and can eliminate row checks for the full panels of M128/M144.
-        int activation_lane = lane;
-        asm volatile("" : "+v"(activation_lane) :: "memory");
-        activation_row_id = activation_lane & 15;
-    } else {
-        activation_row_id = lane & 15;
-        asm volatile("" : "+v"(activation_row_id) :: "memory");
-    }
+    // Preserve the 0..15 bound so full panels need no row checks.
+    int activation_lane = lane;
+    asm volatile("" : "+v"(activation_lane) :: "memory");
+    const int activation_row_id = activation_lane & 15;
 
     #pragma unroll
     for (int mi = 0; mi < M16Tiles; ++mi) {
@@ -5884,7 +5877,7 @@ __device__ __forceinline__ void l1_quantize(
         // All 8 producers must finish this table before any consumer reads it.
         __syncthreads();
         const uint32_t xrow = static_cast<uint32_t>(lane) & 15u;
-        const uint32_t reordered = (M16Tiles == 8 ? kMatrixLayout<kVariant, true> : kMlsNine<kVariant, true>) ? matrix_column(column) : column;
+        const uint32_t reordered = GemmBlock<M16Tiles, Wide>::kLoadL2 ? matrix_column(column) : column;
         const uint32_t dst0 = xrow * OutputStride + reordered;
         #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -6053,8 +6046,7 @@ __device__ __forceinline__ void l1_quantize(
         const uint32_t lo = wfp4a8_pack4_fp8(q[0], q[1], q[2], q[3]);
         const uint32_t hi = wfp4a8_pack4_fp8(q[4], q[5], q[6], q[7]);
         int dst = column;
-        if constexpr ((M16Tiles == 8 && kMatrixLayout<kVariant, true>) ||
-                      (M16Tiles >= 9 && kMlsNine<kVariant, true>))
+        if constexpr (GemmBlock<M16Tiles, Wide>::kLoadL2)
             dst = matrix_column(column);
         *reinterpret_cast<uint64_t*>(output + row * OutputStride + dst) =
             static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
@@ -6065,29 +6057,26 @@ __device__ __forceinline__ void l1_quantize(
 
 namespace w8 {
 
-template <PrefillVariant kVariant, bool kTuneV41 = false, typename Run>
+// Scheduler owns the row range. Both GEMMs select an inlined implementation
+// for that same range. Never round an unsupported large tile down to M80.
+template <bool Wide, bool FastM144, typename Run>
 __device__ __forceinline__ void select_rows(int valid_m, Run run) {
-    if (valid_m <= 16)
-        run.template operator()<1>();
-    else if ((kVariant == PrefillVariant::LinearM80 || uses_matrix(kVariant)) && valid_m <= 32)
-        run.template operator()<2>();
-    else if (kVariant == PrefillVariant::LinearM80 && valid_m <= 48)
-        run.template operator()<3>();
-    else if (valid_m <= 64)
-        run.template operator()<4>();
-    else if constexpr (kVariant == PrefillVariant::LinearM80)
+    if (valid_m <= 16) return run.template operator()<1>();
+    if (valid_m <= 32) return run.template operator()<2>();
+    if constexpr (!Wide) {
+        if (valid_m <= 48) return run.template operator()<3>();
+    }
+    if (valid_m <= 64) return run.template operator()<4>();
+    if constexpr (!Wide) {
         run.template operator()<5>();
-    else if (valid_m <= 80)
-        run.template operator()<5>();
-    else if (valid_m <= 128)
-        run.template operator()<8>();
-    else if constexpr (!kTuneV41 && kWideTen<kVariant>) {
-        if (valid_m > 144)
-            run.template operator()<10>();
-        else
-            run.template operator()<9>();
-    } else
+    } else {
+        if (valid_m <= 80) return run.template operator()<5>();
+        if (valid_m <= 128) return run.template operator()<8>();
+        if constexpr (!FastM144 && kMlsL1 && kMlsL2) {
+            if (valid_m > 144) return run.template operator()<10>();
+        }
         run.template operator()<9>();
+    }
 }
 
 template <typename Problem, typename Tile, bool kTuneV41, bool kCache>
@@ -6097,7 +6086,7 @@ __device__ __forceinline__ void l1(
     int group, char* lds, float activation_clamp, bool fast_math) {
     constexpr int H = Problem::kHidden;
     constexpr int IH = Problem::kIH;
-    constexpr PrefillVariant kVariant = Tile::kVariant;
+    constexpr bool Wide = kWideRows<Problem>;
     constexpr bool FastActivation = Tile::kFastFp4Activation;
     input = w4a8_uniform_ptr(input);
     weight = w4a8_uniform_ptr(weight);
@@ -6108,21 +6097,21 @@ __device__ __forceinline__ void l1(
     auto run = [&]<int M16Tiles>() {
         wfp4a8_acc_t c[2][2 * M16Tiles]{};
 #if defined(__FAST_MATH__) && defined(__gfx938__)
-        if constexpr (FastActivation && M16Tiles == 9 && kWideTen<kVariant>) {
-            gemm_nine_activated<kVariant, kCache>(input, weight, lds, valid_m,
+        if constexpr (FastActivation && M16Tiles == 9 && GemmBlock<M16Tiles, Wide>::kLoadBoth) {
+            gemm_nine_activated<kCache>(input, weight, lds, valid_m,
                 input_scale, weight_scale, activation_clamp, c,
                 uint32_t(kTuneV41 && (blockIdx.x >= gridDim.x / 2u)));
         } else
-        if constexpr (FastActivation && M16Tiles == 10 && kWideTen<kVariant>) {
-            gemm_ten_activated<kVariant>(input, weight, lds, valid_m,
+        if constexpr (FastActivation && M16Tiles == 10 && GemmBlock<M16Tiles, Wide>::kLoadBoth) {
+            gemm_ten_activated(input, weight, lds, valid_m,
                 input_scale, weight_scale, activation_clamp, c);
         } else
 #endif
-            gemm<H, 2 * IH, M16Tiles, false, Tile, kTuneV41, kCache>(input, weight, lds, valid_m, nullptr, c);
-        l1_quantize<M16Tiles, FastActivation, kVariant, IH, kTuneV41>(input_scale, weight_scale, valid_m,
+            gemm<Problem, M16Tiles, false, Tile::kCombineType, kTuneV41, kCache>(input, weight, lds, valid_m, nullptr, c);
+        l1_quantize<M16Tiles, FastActivation, Wide, IH, kTuneV41>(input_scale, weight_scale, valid_m,
             output + group * kHalfN, output_scale, group, lds, activation_clamp, fast_math, c);
     };
-    select_rows<kVariant, kTuneV41>(valid_m, run);
+    select_rows<Wide, kTuneV41>(valid_m, run);
 }
 
 #if defined(__gfx938__)
@@ -6474,18 +6463,18 @@ __device__ __forceinline__ void l2(
     const uint64_t* combine_rows, const float* peak, int panel, const float* route) {
     constexpr int H = Problem::kHidden;
     constexpr int IH = Problem::kIH;
-    constexpr PrefillVariant kVariant = Tile::kVariant;
+    constexpr bool Wide = kWideRows<Problem>;
     constexpr auto kCombine = Tile::kCombineType;
     input = w4a8_uniform_ptr(input);
     weight = w4a8_uniform_ptr(weight);
     input_scale = w4a8_uniform_ptr(input_scale);
     weight_scale = w4a8_uniform_ptr(weight_scale);
-    constexpr int kRatioRows = kVariant == PrefillVariant::LinearM80 ? kM80 : kMaxM;
+    constexpr int kRatioRows = Wide ? kMaxM : kM80;
     auto prepare = [&]<int Rows>() {
         wfp4a8_w8_l2_prepare_scales<Rows, Problem, Tile, kTuneV41>(
             input_scale, ratios, valid_m, peak, panel == 0 ? combine_rows : nullptr, route);
     };
-    if constexpr (!kTuneV41 && kWideTen<kVariant>) {
+    if constexpr (!kTuneV41 && Wide && kMlsL1 && kMlsL2) {
         if (valid_m > 144) prepare.template operator()<160>();
         else prepare.template operator()<kRatioRows>();
     } else {
@@ -6493,7 +6482,7 @@ __device__ __forceinline__ void l2(
     }
     auto run = [&]<int M16Tiles>() {
         wfp4a8_acc_t c[2][2 * M16Tiles]{};
-        gemm<IH, H, M16Tiles, true, Tile, kTuneV41, kCache>(input, weight, lds, valid_m, ratios, c);
+        gemm<Problem, M16Tiles, true, kCombine, kTuneV41, kCache>(input, weight, lds, valid_m, ratios, c);
         if constexpr (kTuneV41) {
             __builtin_amdgcn_sched_barrier(0);
             if (blockIdx.x >= gridDim.x / 2u) asm volatile("s_setprio 2" ::: "memory");
@@ -6505,15 +6494,13 @@ __device__ __forceinline__ void l2(
         else if constexpr (kCombine == CombineType::Fp8)
             fp8_l2_epilogue(weight_scale, ratios, combine_rows, valid_m, lds, c);
         else
-        if constexpr ((M16Tiles == 8 && kMatrixLayout<kVariant, true>) || (M16Tiles == 9 && kMlsNine<kVariant, true>) || (M16Tiles == 10 && kWideTen<kVariant>))
+        if constexpr (GemmBlock<M16Tiles, Wide>::kLoadL2)
             adjacent_l2_epilogue(weight_scale, ratios, combine_rows, valid_m, lds, c);
-        else if constexpr (M16Tiles >= 9 && kMlsNine<kVariant, true>)
-            transpose_l2_epilogue(weight_scale, ratios, combine_rows, valid_m, lds, c);
         else
 #endif
-            wfp4a8_w8_l2_epilogue<M16Tiles, uses_matrix(kVariant)>(weight_scale, ratios, combine_rows, valid_m, c);
+            wfp4a8_w8_l2_epilogue<M16Tiles, Wide>(weight_scale, ratios, combine_rows, valid_m, c);
     };
-    select_rows<kVariant, kTuneV41>(valid_m, run);
+    select_rows<Wide, kTuneV41>(valid_m, run);
 }
 
 } // namespace w8

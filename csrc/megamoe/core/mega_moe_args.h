@@ -20,7 +20,7 @@ namespace deep_gemm::mega {
 namespace wfp4a8 {
 // Only the Prefill entry can supply a valid input. Decode and other
 // callers leave it Unset, even when their LaunchConfig is empty.
-enum class PrefillInputKind : uint8_t { Unset, ManualLinear, Linear, K8 };
+enum class PrefillInputKind : uint8_t { Unset, ManualLinear, K8 };
 struct PrefillLaunch;
 }  // namespace wfp4a8
 

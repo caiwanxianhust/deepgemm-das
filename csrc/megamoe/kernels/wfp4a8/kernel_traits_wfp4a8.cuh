@@ -19,17 +19,15 @@ struct Wfp4a8PrefillShape {
 };
 
 // Compile-time properties of an instantiated kernel. The fast path bundles
-// the one-expert-per-lane lookup, paired loads and the M144 ticket protocol.
+// paired loads and the M144 ticket protocol. Expert lookup uses runtime EPR.
 // Tuning D/E/P never changes these properties.
 template <typename Problem, typename Tile, bool Cache>
 struct KernelTraits {
     static constexpr bool kDynamic = Problem::kTopK == 0;
     static constexpr bool kPairM = Tile::kTotalWarps == 8;
-    static constexpr bool kUseM80 = kPairM && Tile::kVariant == PrefillVariant::LinearM80;
-    static constexpr bool kMatrix = kPairM && uses_matrix(Tile::kVariant);
-    static constexpr uint32_t kPairedMBlocks = !kPairM ? 0 : (kUseM80 ? 1 : 2);
-    static constexpr bool kFoldRows = kMatrix && !DG_W4A8_WATCHDOG &&
-        w8::kMatrixLayout<Tile::kVariant, false> && w8::kMatrixLayout<Tile::kVariant, true>;
+    static constexpr bool kWideRows = kPairM && w8::kWideRows<Problem>;
+    static constexpr uint32_t kPairedMBlocks = !kPairM ? 0 : (kWideRows ? 2 : 1);
+    static constexpr bool kFoldRows = kWideRows && !DG_W4A8_WATCHDOG && w8::kMlsL1 && w8::kMlsL2;
 
     static constexpr bool kV41Shape = (Problem::kTopK == 6 || Problem::kTopK == 3) &&
         Problem::kHidden == 5120 && Problem::kIH == 2304;
@@ -37,10 +35,9 @@ struct KernelTraits {
     static constexpr bool kQuantized = Tile::kCombineType != CombineType::Bf16;
     // The fast M144 GEMM implements the expanded BF8 loads for both M128
     // and M144. Its weight reader is independent of the return-row encoding.
-    static constexpr bool kFastM144Tile = kMatrix && kQuantized && kV41Shape &&
-        Problem::kTopK == 6 && Problem::kEPR <= kWarpSize;
+    static constexpr bool kFastM144Tile = kWideRows && kQuantized && Problem::kTopK == 6;
     static constexpr bool kFastM144 = kFoldRows && kFastM144Tile;
-    static constexpr bool kStoreReturnRow = kFastM144 && Problem::kEPR == 48 && Problem::kNR == 8;
+    static constexpr bool kStoreReturnRow = kFastM144;
 #if defined(__FAST_MATH__) && !DG_W4A8_WATCHDOG
     static constexpr bool kHasCacheReader = kFastM144Tile && Tile::kFastFp4Activation;
 #else
@@ -55,7 +52,7 @@ struct KernelTraits {
     static_assert(Tile::kTotalWarps == 4 || kPairM, "BM64 requires four or eight waves");
     static_assert(!kPairM || (DG_W4A8_SCHED_OPT && (kV41Shape || kV42Shape) && Tile::kL1NGroup == 1),
                   "Eight-wave pairing requires a supported Packed8 NG1 shape");
-    static_assert(kDynamic || !kQuantized || ((kMatrix || kUseM80) && (kV41Shape || kV42Shape)));
+    static_assert(kDynamic || !kQuantized || (kPairM && (kV41Shape || kV42Shape)));
     static_assert(!kFoldRows || (kPairedMBlocks == 2 && kW8MergedTailRows == 16 && Problem::kIH / 256 == 9));
     static_assert(Tile::kL1NGroup >= 1 && Tile::kL1NGroup <= 4);
 };
@@ -67,9 +64,9 @@ struct GemmLdsLayout {
     static constexpr uint32_t kGroupK = (Tile::kL1BN / 2) * Tile::kL1NGroup;
     static constexpr uint32_t kMathRows = Traits::kFoldRows ? 160u :
         (Traits::kPairM ? Traits::kPairedMBlocks * Tile::kBM + kW8MergedTailRows : Tile::kBM);
-    static constexpr uint32_t kAStageRows = (Traits::kUseM80 || Traits::kMatrix) ? kMathRows :
-        (Traits::kPairM ? 2 * Tile::kBM : Tile::kBM);
-    static constexpr uint32_t kScaleOffset = kAStageRows * Tile::kBK * (Traits::kUseM80 ? 4 : 2);
+    // Single-block tiles batch two K steps per bank.
+    static constexpr uint32_t kBanks = Traits::kPairedMBlocks == 1 ? 4 : 2;
+    static constexpr uint32_t kScaleOffset = kMathRows * Tile::kBK * kBanks;
     static constexpr uint32_t kScaleStride = (Traits::kDynamic ? kPrefillMaxIH : Problem::kIH) / kGroupK + 1;
     static constexpr uint32_t kScaleBytes = Traits::kPairM
         ? ((kMathRows * (Problem::kIH / kGroupK) * sizeof(float) + 255u) / 256u) * 256u

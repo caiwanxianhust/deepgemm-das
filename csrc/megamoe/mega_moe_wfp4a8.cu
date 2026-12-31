@@ -65,11 +65,11 @@ static int require_wfp4a8_gfx938() {
 
 // Each wave dispatches whole tokens and indexes up to two experts per lane.
 static PrefillTopology check_topology(int ranks, int experts, int topk) {
-    TORCH_CHECK(ranks == 1 || ranks == 2 || ranks == 4 || ranks == 8,
+    TORCH_CHECK(ranks > 0 && ranks <= kPrefillMaxRanks && (ranks & (ranks - 1)) == 0,
                 "WFP4A8 Prefill requires EP 1, 2, 4 or 8, got ", ranks);
     TORCH_CHECK(experts > 0 && experts % ranks == 0, "Invalid WFP4A8 expert partition");
     const int epr = experts / ranks;
-    TORCH_CHECK(epr > 0 && epr <= kWarpSize * kW4A8ExpertsPerLaneCap,
+    TORCH_CHECK(epr > 0 && epr <= kPrefillMaxEPR,
                 "WFP4A8 Prefill requires 1..128 experts per rank, got ", epr);
     TORCH_CHECK(topk > 0 && topk <= kPrefillMaxTopK && topk <= epr,
                 "WFP4A8 Prefill requires TopK in 1..", kPrefillMaxTopK,
@@ -249,7 +249,7 @@ static void wfp4a8_mega_moe_launch(
     const auto config = select_prefill(ep, num_max_tokens_per_rank,
                                        num_topk, hidden, ih, num_cus, options,
                                        KernelRegistry::instance(), specialized);
-    TORCH_CHECK(layout.empty() || layout == layout_name(config.layout),
+    TORCH_CHECK(layout.empty() || layout == kPrefillInputLayout,
                 "WFP4A8 launch configuration changed after buffer allocation");
 
     MegaMoeTensorArgs args{};
@@ -269,9 +269,7 @@ static void wfp4a8_mega_moe_launch(
     args.num_topk                = num_topk;
     args.hidden                  = hidden;
     args.intermediate_hidden     = ih;
-    args.prefill_input           = layout.empty() ? PrefillInputKind::ManualLinear :
-                                   config.layout == InputLayout::K8 ? PrefillInputKind::K8 :
-                                                                     PrefillInputKind::Linear;
+    args.prefill_input           = layout.empty() ? PrefillInputKind::ManualLinear : PrefillInputKind::K8;
     args.activation_clamp        = activation_clamp;
     args.fast_math               = fast_math;
     (void)signal_ptrs;  // Peer signal pointers live in the IPC header.
@@ -381,12 +379,11 @@ static void mega_moe_preprocess_fp8_launch(
     torch::Tensor out_topk_idx,
     torch::Tensor out_topk_weights,
     int64_t rows, const std::string& layout) {
-    const bool matrix_order = layout == "k8";
     require_wfp4a8_gfx938();
     wfp4a8_common::validate_preprocess_tensors(
         x_bf16, topk_idx, topk_weights, out_fp8, out_scale,
         out_topk_idx, out_topk_weights, rows, /*require_hidden_mult8=*/true);
-    TORCH_CHECK(layout.empty() || layout == "linear" || matrix_order, "Invalid WFP4A8 input layout");
+    TORCH_CHECK(layout == kPrefillInputLayout, "WFP4A8 Prefill preprocess requires K8 input layout");
     TORCH_CHECK(x_bf16.size(1) > 0 && x_bf16.size(1) <= INT32_MAX / 2 && rows <= INT32_MAX,
                 "Invalid WFP4A8 preprocess dimensions");
     const int hidden = static_cast<int>(x_bf16.size(1));
@@ -395,8 +392,7 @@ static void mega_moe_preprocess_fp8_launch(
     const bool topk_idx_i64 = (topk_idx.scalar_type() == torch::kInt64);
     const bool topk_weights_bf16 = (topk_weights.scalar_type() == torch::kBFloat16);
 
-    TORCH_CHECK(!matrix_order || (hidden == 5120 && (topk == 6 || topk == 3)),
-                "Invalid WFP4A8 K8 input shape");
+    TORCH_CHECK(hidden % 512 == 0, "Invalid WFP4A8 K8 input shape");
     const auto device = x_bf16.device();
     TORCH_CHECK(x_bf16.is_cuda() && device.index() == c10::cuda::current_device() &&
                 topk_idx.device() == device && topk_weights.device() == device &&
@@ -413,9 +409,7 @@ static void mega_moe_preprocess_fp8_launch(
                 out_fp8.element_size() == 1 && out_scale.scalar_type() == torch::kFloat32 &&
                 out_topk_idx.scalar_type() == torch::kInt64 && out_topk_weights.scalar_type() == torch::kFloat32,
                 "WFP4A8 prefill requires contiguous buffer slices on the input GPU");
-    const auto launch = matrix_order ? launch_mega_moe_preprocess_fp8<true>
-                                     : launch_mega_moe_preprocess_fp8<false>;
-    launch(
+    launch_mega_moe_preprocess_fp8(
         x_bf16.data_ptr(),
         topk_idx.data_ptr(),
         topk_weights.data_ptr(),
@@ -433,7 +427,7 @@ void register_wfp4a8_bindings(pybind11::module& m) {
     m.def("wfp4a8_prefill_config", [](int ranks, int experts, int capacity, int topk, int h, int ih) {
         const auto cfg = prefill_config(ranks, experts, capacity, topk, h, ih);
         const auto bucket = prefill_table_bucket(cfg, capacity, require_wfp4a8_gfx938());
-        return std::make_tuple(layout_name(cfg.layout), cfg.path == PrefillPath::Specialized, bucket);
+        return std::make_tuple(kPrefillInputLayout, cfg.path == PrefillPath::Specialized, bucket);
     });
     // Inspect uses the same fallback selection as a forward with no table hit.
     m.def("wfp4a8_prefill_default_handle", [](int ranks, int experts, int capacity, int topk, int h, int ih,
@@ -456,7 +450,7 @@ void register_wfp4a8_bindings(pybind11::module& m) {
           pybind11::arg("topk_idx"), pybind11::arg("topk_weights"),
           pybind11::arg("out_fp8"), pybind11::arg("out_scale"),
           pybind11::arg("out_topk_idx"), pybind11::arg("out_topk_weights"),
-          pybind11::arg("rows"), pybind11::arg("input_layout") = "");
+          pybind11::arg("rows"), pybind11::arg("input_layout"));
 
     m.def("wfp4a8_mega_moe", &wfp4a8_mega_moe_launch,
           pybind11::arg("y"),

@@ -43,10 +43,10 @@ void check_prefill_phase_guard() {
         return registry.register_kernel(std::move(meta));
     };
     using Decode = Wfp4a8DecodeTileSpec<16, 512, 256, 8, 2>;
-    using Linear = Wfp4a8PrefillTileSpec<PrefillVariant::LinearM80>;
+    using Standard = Wfp4a8PrefillTileSpec<PrefillVariant::Standard>;
     using Generic = ProblemSpec<0, 0, 0>;
     const auto decode = add(make_kernel_meta<Wfp4a8DecodeContract, V41EP8, Decode>(kCuMask64Or72));
-    const auto linear = add(make_kernel_meta<Wfp4a8PrefillContract, V41EP8, Linear>(kCuMask64Or72));
+    const auto standard = add(make_kernel_meta<Wfp4a8PrefillContract, V41EP8, Standard>(kCuMask64Or72));
     const auto generic = add(make_kernel_meta<Wfp4a8PrefillContract, Generic, Wfp4a8PrefillW4TileSpec<1>>(kCuMask64Or72));
 
     MegaMoeTensorArgs args{};
@@ -58,16 +58,16 @@ void check_prefill_phase_guard() {
     };
     registry.launch(decode, args, {}, 64, nullptr);
     rejected(generic);
-    rejected(linear);
+    rejected(standard);
     LaunchConfig empty_prefill{};
     empty_prefill.extra = Wfp4a8PrefillExtraLaunch{};
     rejected(decode, empty_prefill);
-    rejected(linear, empty_prefill);
+    rejected(standard, empty_prefill);
     args.prefill_input = PrefillInputKind::ManualLinear;
     registry.launch(generic, args, {}, 64, nullptr);
     rejected(decode);
-    args.prefill_input = PrefillInputKind::Linear;
-    registry.launch(linear, args, empty_prefill, 64, nullptr);
+    args.prefill_input = PrefillInputKind::K8;
+    registry.launch(standard, args, empty_prefill, 64, nullptr);
     rejected(decode);
 }
 
@@ -88,18 +88,18 @@ void check_prefill_topology() {
 
     using Shape = ProblemSpec<6, 5120, 2304>;
     using EP4 = ProblemSpec<6, 5120, 2304, 96, 4>;
-    using Tile = Wfp4a8PrefillTileSpec<PrefillVariant::MatrixOverlap, CombineType::Bf16>;
-    using Fp8Tile = Wfp4a8PrefillTileSpec<PrefillVariant::MatrixOverlap, CombineType::Fp8>;
-    static_assert(default_prefill_hash(PrefillVariant::MatrixOverlap) == Tile::kSpecHash);
+    using Tile = Wfp4a8PrefillTileSpec<PrefillVariant::Overlap, CombineType::Bf16>;
+    using Fp8Tile = Wfp4a8PrefillTileSpec<PrefillVariant::Overlap, CombineType::Fp8>;
+    static_assert(default_prefill_hash(PrefillVariant::Overlap) == Tile::kSpecHash);
     assert(select(4, 96).path == PrefillPath::Generic);
     add(make_kernel_meta<Wfp4a8PrefillContract, Shape, Tile>(kCuMask64Or72));
     add(make_kernel_meta<Wfp4a8PrefillContract, EP4, Fp8Tile>(kCuMask64Or72));
     // Neither wildcard BF16 nor exact FP8 can stand in for mandatory exact BF16.
     const auto fallback = select(4, 96);
-    assert(fallback.path == PrefillPath::Generic && fallback.layout == InputLayout::Linear);
+    assert(fallback.path == PrefillPath::Generic && !fallback.model);
     add(make_kernel_meta<Wfp4a8PrefillContract, EP4, Tile>(kCuMask64));
     const auto config = select(4, 96);
-    assert(config.path == PrefillPath::Specialized && config.layout == InputLayout::K8);
+    assert(config.path == PrefillPath::Specialized && config.model);
     assert(select(8, 96).path == PrefillPath::Generic && select(4, 48).path == PrefillPath::Generic);
     assert(select(4, 96, 72).path == PrefillPath::Generic);
     options.scheduler = false;
@@ -118,7 +118,7 @@ void check_prefill_topology() {
     assert(select(4, 96).path == PrefillPath::Generic);
     auto generic = generic_prefill_plan(64);
     apply_launch_overrides(generic, options, 96);
-    assert(generic.grid == 128 && generic.waves == 4 && generic.variant == PrefillVariant::Generic);
+    assert(generic.grid == 128);
 
     options.eight_waves = 1;
     options.grid = 240;
@@ -126,16 +126,16 @@ void check_prefill_topology() {
     assert(select(4, 96).path == PrefillPath::Specialized);
     auto manual = resolve_prefill_plan(*config.model, 4096, 4096, 64, {});
     apply_launch_overrides(manual, options, 96);
-    assert(manual.waves == 8 && manual.grid == 240 && manual.dispatch_shards == 8);
+    assert(manual.grid == 240 && manual.dispatch_shards == 8);
 
     // A tactic may select any of the 96 local experts and override the measured split.
     const auto& ep4 = *config.model;
     const auto base = resolve_prefill_plan(ep4, 1024, 4096, 64, {});
-    assert(base.variant == PrefillVariant::MatrixOverlap && base.prepull_experts == 2 && base.pull_ctas == 14);
+    assert(ep4.default_variant({1024, 4096, 64, CombineType::Fp8}) == PrefillVariant::Overlap && base.prepull_experts == 2 && base.pull_ctas == 14);
     assert(base.dispatch_shards == 13);
     // A new implementation can opt into a different set of launch options.
     constexpr auto ep2 = prefill_model<ProblemSpec<6, 5120, 2304, 96, 2>>(
-        PrefillTiles::LinearAndMatrix, standard_capacity,
+        PrefillSchedules::WithOverlap, standard_capacity,
         [](const PrefillOptions& opts, int ih, int cap) { return opts.l1_ngroup(ih, cap) == 3; });
     PrefillOptions alternate;
     alternate.ngroup = 3;
@@ -160,68 +160,72 @@ void check_prefill_plans() {
     const auto& v41 = *find_prefill_model(6, 5120, 2304, 48, 8);
     auto check = [&](int cus, int t, int capacity, PrefillVariant variant, int d, int e, int p) {
         const auto plan = resolve_prefill_plan(v41, t, capacity, cus, {});
-        assert(plan.grid == 2 * cus && plan.variant == variant && plan.waves == 8);
+        assert(plan.grid == 2 * cus);
+        assert(v41.default_variant({t, capacity, cus, CombineType::Fp8}) == variant);
         assert(plan.dispatch_shards == d && plan.prepull_experts == e && plan.pull_ctas == p);
         const auto int8 = resolve_prefill_plan(v41, t, capacity, cus, {}, CombineType::Int8);
-        assert(int8.grid == plan.grid && int8.variant == variant && int8.waves == 8);
+        assert(int8.grid == plan.grid);
+        assert(v41.default_variant({t, capacity, cus, CombineType::Int8}) == variant);
         assert(int8.dispatch_shards == d && int8.prepull_experts == e && int8.pull_ctas == p);
     };
-    check(64, 256, 256, PrefillVariant::LinearM80, 4, 6, 6);
-    check(64, 512, 512, PrefillVariant::LinearM80, 8, 2, 14);
-    check(64, 1024, 1024, PrefillVariant::Matrix, 13, 1, 12);
+    check(64, 256, 256, PrefillVariant::Standard, 4, 6, 6);
+    check(64, 512, 512, PrefillVariant::Standard, 8, 2, 14);
+    check(64, 1024, 1024, PrefillVariant::Standard, 13, 1, 12);
     // V4.1 uses 11 pull CTAs for exact-size 2K/4K/8K buffers on both devices.
-    check(64, 2048, 2048, PrefillVariant::Matrix, 26, 1, 11);
-    check(64, 2048, 8192, PrefillVariant::MatrixOverlap, 26, 1, 14);
-    check(64, 2048, 20480, PrefillVariant::MatrixOverlap, 26, 1, 14);
-    check(64, 4096, 4096, PrefillVariant::MatrixOverlap, 26, 1, 11);
-    check(64, 8192, 8192, PrefillVariant::MatrixOverlap, 24, 1, 11);
-    check(64, 256, 4096, PrefillVariant::Matrix, 4, 6, 6);
-    check(64, 256, 8192, PrefillVariant::Matrix, 8, 2, 24);
-    check(64, 0, 512, PrefillVariant::LinearM80, 8, 0, 0);
-    check(72, 256, 4096, PrefillVariant::Matrix, 24, 0, 0);
-    check(72, 256, 8192, PrefillVariant::Matrix, 4, 2, 12);
-    check(72, 1024, 20480, PrefillVariant::Matrix, 13, 1, 18);
-    check(72, 8192, 20480, PrefillVariant::MatrixOverlap, 24, 1, 11);
-    check(72, 2048, 2048, PrefillVariant::Matrix, 26, 1, 11);
-    check(72, 4096, 4096, PrefillVariant::MatrixOverlap, 24, 1, 11);
-    check(72, 8192, 8192, PrefillVariant::MatrixOverlap, 24, 1, 11);
-    check(72, 4096, 8192, PrefillVariant::MatrixOverlap, 24, 1, 11);
-    check(64, 4096, 20480, PrefillVariant::MatrixOverlap, 26, 1, 11);
-    check(72, 10240, 20480, PrefillVariant::MatrixOverlap, 24, 1, 11);
+    check(64, 2048, 2048, PrefillVariant::Standard, 26, 1, 11);
+    check(64, 2048, 8192, PrefillVariant::Overlap, 26, 1, 14);
+    check(64, 2048, 20480, PrefillVariant::Overlap, 26, 1, 14);
+    check(64, 4096, 4096, PrefillVariant::Overlap, 26, 1, 11);
+    check(64, 8192, 8192, PrefillVariant::Overlap, 24, 1, 11);
+    check(64, 256, 4096, PrefillVariant::Standard, 4, 6, 6);
+    check(64, 256, 8192, PrefillVariant::Standard, 8, 2, 24);
+    check(64, 0, 512, PrefillVariant::Standard, 8, 0, 0);
+    check(72, 256, 4096, PrefillVariant::Standard, 24, 0, 0);
+    check(72, 256, 8192, PrefillVariant::Standard, 4, 2, 12);
+    check(72, 1024, 20480, PrefillVariant::Standard, 13, 1, 18);
+    check(72, 8192, 20480, PrefillVariant::Overlap, 24, 1, 11);
+    check(72, 2048, 2048, PrefillVariant::Standard, 26, 1, 11);
+    check(72, 4096, 4096, PrefillVariant::Overlap, 24, 1, 11);
+    check(72, 8192, 8192, PrefillVariant::Overlap, 24, 1, 11);
+    check(72, 4096, 8192, PrefillVariant::Overlap, 24, 1, 11);
+    check(64, 4096, 20480, PrefillVariant::Overlap, 26, 1, 11);
+    check(72, 10240, 20480, PrefillVariant::Overlap, 24, 1, 11);
     assert(resolve_prefill_plan(v41, 4096, 4096, 64, {}, CombineType::Bf16).pull_ctas == 20);
     assert(resolve_prefill_plan(v41, 4096, 4096, 72, {}, CombineType::Bf16).pull_ctas == 22);
     using V = PrefillVariant;
     // Stage 1 may choose the other K8 implementation with an empty launch.
-    const auto pinned = resolve_prefill_plan(v41, 1024, 8192, 64, {}, CombineType::Fp8, V::MatrixOverlap);
-    assert(pinned.variant == V::MatrixOverlap && pinned.dispatch_shards == 13);
+    const auto pinned = resolve_prefill_plan(v41, 1024, 8192, 64, {}, CombineType::Fp8, V::Overlap);
+    assert(pinned.dispatch_shards == 13);
     assert(pinned.prepull_experts == 1 && pinned.pull_ctas == 12);
     LaunchConfig partial{};
     partial.num_dispatch_ctas = 27;
     partial.extra = Wfp4a8PrefillExtraLaunch{};
-    const auto trial = resolve_prefill_plan(v41, 4096, 8192, 64, partial, CombineType::Fp8, V::Matrix);
-    assert(trial.variant == V::Matrix && trial.dispatch_shards == 27);
+    const auto trial = resolve_prefill_plan(v41, 4096, 8192, 64, partial, CombineType::Fp8, V::Standard);
+    assert(trial.dispatch_shards == 27);
     assert(trial.prepull_experts == 1 && trial.pull_ctas == 11);
     try {
-        resolve_prefill_plan(v41, 4096, 8192, 64, {}, CombineType::Fp8, V::LinearM80);
-        assert(false && "Incompatible input layout accepted");
+        const auto& v42 = *find_prefill_model(8, 6144, 2048, 32, 8);
+        resolve_prefill_plan(v42, 4096, 8192, 64, {}, CombineType::Fp8, V::Overlap);
+        assert(false && "Unsupported Overlap schedule accepted");
     } catch (const std::runtime_error&) {}
     assert(v41.preferred(512, 80) == V::Generic);
-    assert(find_prefill_model(3, 5120, 2304, 48, 8)->preferred(2048, 72) == V::Matrix);
+    assert(find_prefill_model(3, 5120, 2304, 48, 8)->preferred(2048, 72) == V::Standard);
     assert(find_prefill_model(3, 5120, 2304, 48, 8)->preferred(3072, 72) == V::Generic);
-    assert(find_prefill_model(8, 6144, 2048, 32, 8)->preferred(8192, 64) == V::LinearM80);
-    assert(compatible_variant(V::MatrixOverlap, V::Matrix));
-    assert(!compatible_variant(V::MatrixOverlap, V::LinearM80));
+    assert(find_prefill_model(8, 6144, 2048, 32, 8)->preferred(8192, 64) == V::Standard);
+    assert(v41.supports(V::Overlap, 256, 64));
+    assert(!v41.supports(V::Generic, 256, 64));
     constexpr int max_rows = UINT32_MAX / (6 * CombineLayout<CombineType::Int8, 5120>::kRowBytes);
     static_assert(fits_return_rows<V41EP8>(max_rows) && !fits_return_rows<V41EP8>(max_rows + 1));
     for (int cus : {64, 72}) {
         for (int cap : {64, 256, 320, 512, 576, 1024, 2048, 2112, 3072, 4096, 6144, 8192,
                         8256, 10240, 16384, 20480, 32768}) {
-            const auto preferred = cap <= 512 ? V::LinearM80 : cap <= 2048 ? V::Matrix : V::MatrixOverlap;
+            const auto preferred = cap <= 2048 ? V::Standard : V::Overlap;
             for (int t : {0, 1, 256, 513, 1024, 2048, 4096, 8192, 10240, 20480, cap - 1, cap, cap + 1}) {
                 for (auto fmt : {CombineType::Fp8, CombineType::Int8, CombineType::Bf16}) {
                     try {
                         auto p = resolve_prefill_plan(v41, t, cap, cus, {}, fmt);
-                        assert(t <= cap && compatible_variant(p.variant, preferred) && p.grid == 2 * cus);
+                        assert(t <= cap && v41.preferred(cap, cus) == preferred &&
+                               v41.supports(v41.default_variant({t, cap, cus, fmt}), cap, cus) && p.grid == 2 * cus);
                         assert(p.dispatch_shards > 0 && p.dispatch_shards <= kPrefillMaxShards);
                         assert(p.pull_ctas <= p.grid && (p.pull_ctas == 0) == (p.prepull_experts == 0));
                     } catch (const std::runtime_error&) {
@@ -253,9 +257,8 @@ void append_prefill_specs(std::vector<deep_gemm::mega::KernelDescriptor>& specs)
     using namespace deep_gemm::mega;
     using V = wfp4a8::PrefillVariant;
     specs.insert(specs.end(), {
-        Wfp4a8PrefillTileSpec<V::LinearM80, C>::kDesc,
-        Wfp4a8PrefillTileSpec<V::Matrix, C>::kDesc,
-        Wfp4a8PrefillTileSpec<V::MatrixOverlap, C>::kDesc,
+        Wfp4a8PrefillTileSpec<V::Standard, C>::kDesc,
+        Wfp4a8PrefillTileSpec<V::Overlap, C>::kDesc,
         Wfp4a8PrefillW4TileSpec<1, C>::kDesc,
         Wfp4a8PrefillW4TileSpec<2, C>::kDesc,
         Wfp4a8PrefillW4TileSpec<3, C>::kDesc,
@@ -396,7 +399,7 @@ int main() {
     append_prefill_specs<CombineType::Int8>(specs);
     append_prefill_specs<CombineType::Fp8>(specs);
     append_prefill_specs<CombineType::Bf16>(specs);
-    for (auto v : {V::LinearM80, V::Matrix, V::MatrixOverlap}) {
+    for (auto v : {V::Standard, V::Overlap}) {
         for (const auto type : {CombineType::Int8, CombineType::Fp8, CombineType::Bf16}) {
             const auto d = parse_kernel_id(prefill + "_" + wfp4a8::variant_name(v) + "_" + wfp4a8::combine_name(type));
             assert(wfp4a8::descriptor_variant(d) == v);
@@ -404,7 +407,7 @@ int main() {
         }
     }
     for (const uint32_t extra : {wfp4a8::kCombineMask, 1u << 5, uint32_t{kTraitPackScatter}}) {
-        auto d = parse_kernel_id(prefill + "_m80_int8");
+        auto d = parse_kernel_id(prefill + "_matrix_int8");
         d.traits |= extra;
         try {
             format_kernel_id(d);
@@ -412,7 +415,7 @@ int main() {
         } catch (const std::invalid_argument&) {}
     }
     for (const auto* suffix : {"", "_generic_fp8", "_generic_int8", "_m80", "_b512_fp8", "_b4096_fp8",
-                               "_m80_fp16", "_m80_fp8_int8", "_m80_matrix_fp8", "_pf_m80_fp8"}) {
+                               "_m80_fp8", "_matrix_fp16", "_matrix_fp8_int8", "_overlap_matrix_fp8", "_pf_matrix_fp8"}) {
         try {
             parse_kernel_id(prefill + suffix);
             assert(false && "Malformed Prefill kernel ID accepted");

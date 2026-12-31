@@ -167,11 +167,10 @@ struct MegaMoEScheduler {
                 return ticket_prefix_value(e);
         };
         const uint32_t epr = get_num_experts_per_rank();
-        // The registered V4.1 EP8 shape fits in one wave (48 experts).
-        // Lanes 48..63 repeat the final prefix, so an exhausted ticket
-        // passes all 64 upper bounds, including those of empty experts.
+        // A wave can search one upper bound per lane. Wider expert
+        // tables use the prefix search below, even on the same device kernel.
         if constexpr (kTuneV41 && kFoldTickets && !kUseL2Order) {
-            if (!begin) {
+            if (!begin && epr <= kWarpSize) {
                 uint32_t lane;
                 asm volatile("v_mbcnt_lo_u32_b32 %0, -1, 0\n\t"
                              "v_mbcnt_hi_u32_b32 %0, -1, %0" : "=v"(lane));

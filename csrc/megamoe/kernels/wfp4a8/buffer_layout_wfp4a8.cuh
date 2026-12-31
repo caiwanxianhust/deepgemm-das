@@ -268,10 +268,9 @@ BufferSlices slice_sym_buffers(uint8_t* ipc_workspace_base,
                                const uint32_t num_topk,
                                const uint32_t hidden,
                                const uint32_t intermediate_hidden,
-                               const uint32_t slot = 0,
-                               const uint32_t fixed_ranks = 0) {
+                               const uint32_t slot = 0) {
     HCUMegaMoeWorkspace workspace(ipc_workspace_base, num_ranks, num_experts,
-                                   num_max_tokens_per_rank, num_topk, fixed_ranks);
+                                   num_max_tokens_per_rank, num_topk);
 
     const DataLayout fp8_token_layout(hidden);
     const DataLayout bf16_token_layout(hidden * 2);

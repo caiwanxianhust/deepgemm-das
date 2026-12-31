@@ -65,7 +65,7 @@ __device__ static inline void stage_topk_route(
 // FP8 E4M3 preprocess for WFP4A8 MegaMoE: bf16 -> fp8 E4M3 per-token quant +
 // topk copy directly into the W4A8/WFP4A8 symmetric buffer.
 // ============================================================================
-template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16, bool kFixedHidden = false, bool matrix_order = false>
+template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16, bool kFixedHidden = false>
 __global__ __launch_bounds__(Threads)
 void mega_moe_preprocess_fp8_kernel(
     const uint16_t* __restrict__ x_bf16,
@@ -114,7 +114,6 @@ void mega_moe_preprocess_fp8_kernel(
         uint64_t lo, hi;
     };
     // K8 output keeps five vectors per thread for the two-wave row.
-    // The default layout retains its original two vectors per thread.
     constexpr int Steps = kFixedHidden ? 5120 / (Threads * 8) : 2;
     Bf16Vector saved[Steps];
     if constexpr (kFixedHidden) {
@@ -123,10 +122,6 @@ void mega_moe_preprocess_fp8_kernel(
         for (int step = 0; step < Steps; ++step) {
             const int col = (tid + step * Threads) * 8;
             saved[step] = *reinterpret_cast<const Bf16Vector*>(x_bf16 + x_row_offset + col);
-        }
-        if constexpr (!matrix_order) {
-            asm volatile("" : "+v"(saved[0].lo), "+v"(saved[0].hi),
-                               "+v"(saved[1].lo), "+v"(saved[1].hi) :: "memory");
         }
         #pragma unroll
         for (int step = 0; step < Steps; ++step)
@@ -144,7 +139,7 @@ void mega_moe_preprocess_fp8_kernel(
     __syncthreads();
 
     float inv_scale;
-    if constexpr (kFixedHidden && matrix_order) {
+    if constexpr (kFixedHidden) {
         // Both waves see both maxima after the barrier. Computing the
         // same rounded scale per wave saves the second CTA barrier.
         float peak = 0.f;
@@ -177,7 +172,7 @@ void mega_moe_preprocess_fp8_kernel(
         const float x5 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 16)) * inv_scale;
         const float x6 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 32)) * inv_scale;
         const float x7 = bf16_bits_to_float(static_cast<uint16_t>(packed_hi >> 48)) * inv_scale;
-        uint32_t* out_vec = reinterpret_cast<uint32_t*>(out_fp8 + x_row_offset + (matrix_order ? w8::matrix_column(col) : col));
+        uint32_t* out_vec = reinterpret_cast<uint32_t*>(out_fp8 + x_row_offset + w8::matrix_column(col));
         out_vec[0] = wfp4a8::wfp4a8_pack4_fp8(x0, x1, x2, x3);
         out_vec[1] = wfp4a8::wfp4a8_pack4_fp8(x4, x5, x6, x7);
     };
@@ -201,7 +196,7 @@ __device__ __forceinline__ uint32_t packed_max_bf16_bits(uint32_t a, uint32_t b)
 
 // A wave reads and retains one token. Maximum finite BF16 magnitude is ordered
 // by the sign-cleared encoding, so the common path converts only its maximum.
-template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16, bool matrix_order = false>
+template <int Threads, bool TopkIdxI64, bool TopkWeightsBf16>
 __global__ __launch_bounds__(Threads)
 void mega_moe_preprocess_fp8_wave(
     const uint16_t* __restrict__ input, const void* __restrict__ topk_idx,
@@ -221,24 +216,18 @@ void mega_moe_preprocess_fp8_wave(
     }
 
     uint4 data[Steps];
-    auto load = [&](int step) {
+    // Keep the ten independent BF16 reads in flight together.
+    #pragma unroll
+    for (int step = 0; step < Steps; ++step) {
         const int column = (step * 64 + lane) * 8;
-        return *reinterpret_cast<const uint4*>(input + row_base + column);
-    };
-    if constexpr (matrix_order) {
-        // Keep the ten independent BF16 reads in flight together.
-        #pragma unroll
-        for (int step = 0; step < Steps; ++step)
-            data[step] = load(step);
-        __builtin_amdgcn_sched_barrier(0);
+        data[step] = *reinterpret_cast<const uint4*>(input + row_base + column);
     }
+    __builtin_amdgcn_sched_barrier(0);
 
     uint32_t maximum = 0;
     constexpr uint32_t Mask = 0x7fff7fffu;
     #pragma unroll
     for (int step = 0; step < Steps; ++step) {
-        if constexpr (!matrix_order)
-            data[step] = load(step);
         const auto x = data[step];
         const auto lo = packed_max_bf16_bits(x.x & Mask, x.y & Mask);
         const auto hi = packed_max_bf16_bits(x.z & Mask, x.w & Mask);
@@ -279,12 +268,11 @@ void mega_moe_preprocess_fp8_wave(
     for (int step = 0; step < Steps; ++step) {
         const auto x = data[step];
         const int column = (step * 64 + lane) * 8;
-        auto* destination = reinterpret_cast<uint2*>(output + row_base + (matrix_order ? w8::matrix_column(column) : column));
+        auto* destination = reinterpret_cast<uint2*>(output + row_base + w8::matrix_column(column));
         *destination = {quantize_pack(x.x, x.y), quantize_pack(x.z, x.w)};
     }
 }
 
-template <bool matrix_order>
 static inline void launch_mega_moe_preprocess_fp8(
     const void* x_bf16,
     const void* topk_idx,
@@ -299,7 +287,7 @@ static inline void launch_mega_moe_preprocess_fp8(
     const bool topk_idx_i64,
     const bool topk_weights_bf16) {
     constexpr int kThreads = 256;
-    constexpr int kFixedThreads = matrix_order ? 128 : 320;
+    constexpr int kFixedThreads = 128;
     const bool use_fixed = hidden == 5120 && (reinterpret_cast<uintptr_t>(x_bf16) % 16 == 0);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const dim3 grid(std::max(1, rows));
@@ -308,7 +296,7 @@ static inline void launch_mega_moe_preprocess_fp8(
 #define LAUNCH_PREPROCESS_FP8(THREADS, FIXED_HIDDEN, TOPK_I64, TOPK_W_BF16) \
     do { \
         hipLaunchKernelGGL( \
-            (mega_moe_preprocess_fp8_kernel<THREADS, TOPK_I64, TOPK_W_BF16, FIXED_HIDDEN, matrix_order>), \
+            (mega_moe_preprocess_fp8_kernel<THREADS, TOPK_I64, TOPK_W_BF16, FIXED_HIDDEN>), \
             grid, block, 0, stream, \
             static_cast<const uint16_t*>(x_bf16), \
             topk_idx, topk_weights, \
@@ -322,7 +310,7 @@ static inline void launch_mega_moe_preprocess_fp8(
         if (use_fixed && rows >= 8192 && topk == 6) { \
             constexpr int WaveThreads = 128; \
             const dim3 wave_grid(std::max(1, (rows + 1) / 2)); \
-            hipLaunchKernelGGL((mega_moe_preprocess_fp8_wave<WaveThreads, TOPK_I64, TOPK_W_BF16, matrix_order>), \
+            hipLaunchKernelGGL((mega_moe_preprocess_fp8_wave<WaveThreads, TOPK_I64, TOPK_W_BF16>), \
                 wave_grid, dim3(WaveThreads), 0, stream, static_cast<const uint16_t*>(x_bf16), \
                 topk_idx, topk_weights, static_cast<uint8_t*>(out_fp8), out_scale, \
                 out_topk_idx, out_topk_weights, rows, topk); \

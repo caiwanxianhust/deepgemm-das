@@ -54,9 +54,8 @@ void launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& pla
     TORCH_CHECK(err == hipSuccess, "WFP4A8 prepare launch failed: ", hipGetErrorString(err));
 
     // A preprocessed K8 buffer can still fall back to generic BF16 at forward.
-    wfp4a8::PrefillInput<Problem> input;
+    wfp4a8::PrefillInput<Problem> input{};
     if constexpr (Problem::kTopK == 0) input = {shape, args.prefill_input == PrefillInputKind::K8};
-    else input = args.prefill_input == PrefillInputKind::K8;
 
     kernel<<<plan.grid, Tile::kNumThreads, smem, stream>>>(
         args.y, static_cast<const uint8_t*>(args.l1_weights),
@@ -89,6 +88,9 @@ struct Wfp4a8PrefillWrapper {
     static_assert((Problem::kTopK == 0) == (Problem::kNR == 0) &&
                   (Problem::kTopK == 0) == (Problem::kHidden == 0) &&
                   (Problem::kTopK == 0) == (Problem::kIH == 0));
+    // The host key stays topology-specific for Tune. Device code is shared
+    // by all registered EP groups and expert counts with the same shape.
+    using Shape = ProblemSpec<Problem::kTopK, Problem::kHidden, Problem::kIH>;
     static constexpr size_t kSmemBytes = wfp4a8::prefill_smem_bytes(Problem::kEPR * Problem::kNR);
 
     static constexpr auto* model = wfp4a8::find_prefill_model(
@@ -96,7 +98,7 @@ struct Wfp4a8PrefillWrapper {
     static_assert(Problem::kNR == 0 || model != nullptr);
 
     static constexpr auto kernel_ptr() noexcept {
-        return &wfp4a8::mega_moe_wfp4a8_kernel_bm64<Problem, Tile>;
+        return &wfp4a8::mega_moe_wfp4a8_kernel_bm64<Shape, Tile>;
     }
 
     static wfp4a8::Bm64Plan query_plan(int cus, int tokens, int epr,
@@ -139,8 +141,7 @@ struct Wfp4a8PrefillWrapper {
                    args.num_ranks == Problem::kNR && args.num_experts_per_rank == Problem::kEPR &&
                    args.num_topk == Problem::kTopK && args.hidden == Problem::kHidden &&
                    args.intermediate_hidden == Problem::kIH &&
-                   (args.prefill_input == PrefillInputKind::K8) == wfp4a8::uses_matrix(Tile::kVariant) &&
-                   wfp4a8::compatible_variant(Tile::kVariant, model->preferred(args.num_max_tokens_per_rank, cus)) &&
+                   model->supports(Tile::kVariant, args.num_max_tokens_per_rank, cus) &&
                    wfp4a8::valid_prefill_schedule(rt, Problem::kEPR, cus);
         }
     }
@@ -182,7 +183,7 @@ struct Wfp4a8PrefillWrapper {
                               args.num_max_tokens_per_rank);
         }
         wfp4a8::apply_launch_overrides(plan, options, args.num_experts_per_rank);
-        launch_bm64<Problem, Tile>(args, plan, options.cached_control, stream);
+        launch_bm64<Shape, Tile>(args, plan, options.cached_control, stream);
     }
 };
 
@@ -219,11 +220,9 @@ template <CombineType C, size_t I>
 void register_prefill_model(KernelRegistry& reg) {
     constexpr auto& m = wfp4a8::kPrefillModels[I];
     using Problem = ProblemSpec<m.topk, m.hidden, m.ih, m.epr, m.ranks>;
-    register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<PrefillVariant::LinearM80, C>>(reg);
-    if constexpr (m.tiles == wfp4a8::PrefillTiles::LinearAndMatrix) {
-        register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<PrefillVariant::Matrix, C>>(reg);
-        register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<PrefillVariant::MatrixOverlap, C>>(reg);
-    }
+    register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<PrefillVariant::Standard, C>>(reg);
+    if constexpr (m.schedules == wfp4a8::PrefillSchedules::WithOverlap)
+        register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<PrefillVariant::Overlap, C>>(reg);
 }
 
 template <CombineType C, size_t... I>

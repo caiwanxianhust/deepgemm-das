@@ -32,13 +32,6 @@ struct PrefillLaunch {
     bool two_planes;
 };
 
-// Generic and LinearM80 share an input order but not a scheduling protocol.
-constexpr bool compatible_variant(PrefillVariant candidate, PrefillVariant preferred) {
-    if (candidate == PrefillVariant::Generic || preferred == PrefillVariant::Generic)
-        return candidate == preferred;
-    return prefill_input_order(candidate) == prefill_input_order(preferred);
-}
-
 constexpr int kPrefillMaxShards = 240;
 constexpr int kPrefillCtasPerCu = PrefillTileBase::kCTAsPerCU;
 
@@ -67,8 +60,8 @@ inline Bm64Plan resolve_prefill_plan(const PrefillModel& model, int tokens, int 
                                     std::optional<PrefillVariant> selected = std::nullopt) {
     const PrefillLoad load{tokens, capacity, cus, combine};
     const auto variant = selected ? *selected : model.default_variant(load);
-    TORCH_CHECK(compatible_variant(variant, model.preferred(capacity, cus)),
-                "WFP4A8 Prefill input layout mismatch");
+    TORCH_CHECK(model.supports(variant, capacity, cus),
+                "Unsupported WFP4A8 Prefill schedule");
     TORCH_CHECK(tokens >= 0 && tokens <= capacity && variant != PrefillVariant::Generic,
                 "Invalid WFP4A8 Prefill problem");
     TORCH_CHECK(valid_prefill_schedule(rt, model.epr, cus),
@@ -117,19 +110,17 @@ enum class PrefillPath { Generic, Specialized };
 
 struct PrefillConfig {
     PrefillPath path = PrefillPath::Generic;
-    InputLayout layout = InputLayout::Linear;
     const PrefillModel* model = nullptr;  // Points into the immutable specialization list.
 };
 
 // Keep the existing CSV/schema-v2 label at the serialization boundary.
-// Both Matrix and Overlap kernels can run on a K8 buffer regardless of this label.
+// The label is independent of the actual token count and the GEMM row tile.
 inline int prefill_table_bucket(const PrefillConfig& config, int capacity, int cus) {
     if (!config.model) return 0;
     switch (config.model->preferred(capacity, cus)) {
-        case PrefillVariant::LinearM80:     return 512;
-        case PrefillVariant::Matrix:        return 1024;
-        case PrefillVariant::MatrixOverlap: return 8192;
-        case PrefillVariant::Generic:       return 0;
+        case PrefillVariant::Standard: return 1024;
+        case PrefillVariant::Overlap: return 8192;
+        case PrefillVariant::Generic:  return 0;
     }
     TORCH_CHECK(false, "Invalid WFP4A8 Prefill variant");
 }
@@ -145,12 +136,12 @@ inline PrefillConfig select_prefill(PrefillTopology ep, int capacity, int topk, 
     const auto variant = model && model->accepts_options(options, ih, capacity)
         ? model->preferred(capacity, cus) : PrefillVariant::Generic;
     // Forward reuses the negotiated path. A change of environment cannot
-    // silently turn a specialized linear buffer into a generic BF16 one.
+    // silently turn a specialized buffer into a generic BF16 one.
     if (specialized) {
         if (!*specialized) return {};
         TORCH_CHECK(variant != PrefillVariant::Generic,
                     "WFP4A8 Prefill settings changed after buffer allocation");
-        return {PrefillPath::Specialized, prefill_input_order(variant), model};
+        return {PrefillPath::Specialized, model};
     }
     if (variant == PrefillVariant::Generic) return {};
 
@@ -163,7 +154,7 @@ inline PrefillConfig select_prefill(PrefillTopology ep, int capacity, int topk, 
         !cu_mask_matches(meta->supported_cu_mask, cus))
         return {};
 
-    return {PrefillPath::Specialized, prefill_input_order(variant), model};
+    return {PrefillPath::Specialized, model};
 }
 
 // Generic calls and the explicit native baseline use no per-tactic overrides.
