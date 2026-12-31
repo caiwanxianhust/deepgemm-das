@@ -168,11 +168,21 @@ static KernelHandle resolve_generic_handle(int ngroup, CombineType combine) {
 }
 
 // Only native fallback chooses a tile. A Tune handle always keeps its identity.
-static KernelHandle resolve_specialized_handle(const PrefillModel& model, const PrefillLoad& load) {
+static KernelHandle resolve_specialized_handle(const PrefillModel& model, const PrefillLoad& load,
+                                               bool two_planes) {
     const auto variant = model.default_variant(load);
-    const auto handle = KernelRegistry::instance().resolve_by_hash(
-        default_prefill_hash(variant, load.combine), Wfp4a8PrefillContract::kBLayout,
-        model.topk, model.hidden, model.ih, model.epr, model.ranks);
+    const auto resolve = [&](bool cache) {
+        return KernelRegistry::instance().resolve_by_hash(
+            default_prefill_hash(variant, load.combine, cache), Wfp4a8PrefillContract::kBLayout,
+            model.topk, model.hidden, model.ih, model.epr, model.ranks);
+    };
+    // Only the native heuristic has a threshold. An explicit tactic can
+    // benchmark either reader at any T. A pruned build may lack the reader.
+    if (two_planes && load.combine != CombineType::Bf16 && load.tokens >= 2048) {
+        const auto cached = resolve(true);
+        if (cached != kInvalidKernelHandle) return cached;
+    }
+    const auto handle = resolve(false);
     TORCH_CHECK(handle != kInvalidKernelHandle, "Missing WFP4A8 Prefill specialized instance: variant=",
                 variant_name(variant), ", combine=", combine_name(load.combine));
     return handle;
@@ -245,7 +255,6 @@ static void wfp4a8_mega_moe_launch(
         get_local_buffer_total_bytes(num_ranks, num_experts, num_max_tokens_per_rank, num_topk, hidden, ih));
 
     const auto options = prefill_options();
-    const int ngroup = options.checked_ngroup(ih, num_tokens);
     const auto config = select_prefill(ep, num_max_tokens_per_rank,
                                        num_topk, hidden, ih, num_cus, options,
                                        KernelRegistry::instance(), specialized);
@@ -288,8 +297,8 @@ static void wfp4a8_mega_moe_launch(
                     "WFP4A8 Prefill launch overrides require an explicit kernel");
         const PrefillLoad load{num_tokens, num_max_tokens_per_rank, num_cus, combine};
         kernel_handle = path == PrefillPath::Specialized
-            ? resolve_specialized_handle(*config.model, load)
-            : resolve_generic_handle(ngroup, combine);
+            ? resolve_specialized_handle(*config.model, load, two_planes)
+            : resolve_generic_handle(options.checked_ngroup(ih), combine);
     } else {
         TORCH_CHECK(path == PrefillPath::Specialized,
                     "WFP4A8 Prefill tactics require a matching specialization and preprocessed fast math");
@@ -431,13 +440,15 @@ void register_wfp4a8_bindings(pybind11::module& m) {
     });
     // Inspect uses the same fallback selection as a forward with no table hit.
     m.def("wfp4a8_prefill_default_handle", [](int ranks, int experts, int capacity, int topk, int h, int ih,
-                                             int tokens, const std::optional<std::string>& dtype) {
+                                             int tokens, const std::optional<std::string>& dtype, bool two_planes) {
         TORCH_CHECK(tokens >= 0 && tokens <= capacity, "Invalid WFP4A8 Prefill tokens");
         const auto cfg = prefill_config(ranks, experts, capacity, topk, h, ih);
         if (!cfg.model) return kInvalidKernelHandle;
         const auto combine = dtype ? parse_combine_type(*dtype) : CombineType::Fp8;
-        return resolve_specialized_handle(*cfg.model, {tokens, capacity, require_wfp4a8_gfx938(), combine});
-    });
+        return resolve_specialized_handle(*cfg.model, {tokens, capacity, require_wfp4a8_gfx938(), combine}, two_planes);
+    }, pybind11::arg("ranks"), pybind11::arg("experts"), pybind11::arg("capacity"), pybind11::arg("topk"),
+       pybind11::arg("hidden"), pybind11::arg("ih"), pybind11::arg("tokens"), pybind11::arg("dtype"),
+       pybind11::arg("two_planes") = false);
     m.attr("WFP4A8_SCHEDULER_VERSION") = 2;
     m.def("get_symm_buffer_size_for_wfp4a8_mega_moe",
           &get_symm_buffer_size_for_wfp4a8_mega_moe,

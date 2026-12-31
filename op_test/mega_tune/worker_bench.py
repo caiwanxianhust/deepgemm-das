@@ -728,7 +728,14 @@ def _worker_main(rank: int, world_size: int, local_rank: int, args: argparse.Nam
             _load_resume_state(csv_path, expected_ctx=resume_ctx) if args.resume else (set(), {}, {})
         )
 
-        raw_weights, packed_weights = runner.alloc_and_pack_weights(megamoe, epr, H, IH, rank)
+        # A single allocation serves both readers. Plane 0 is identical to
+        # ordinary Packed8. Keep expansion outside all timed forwards.
+        pack_kwargs = {}
+        if prefill:
+            pack_kwargs["wfp4a8_prefill_cache"] = any(
+                meta.get("weight_cache") for meta in dispatcher.valid_metas.values()
+            )
+        raw_weights, packed_weights = runner.alloc_and_pack_weights(megamoe, epr, H, IH, rank, **pack_kwargs)
 
         # L0: Static hardware attribute query for all compiled candidates.
         cand_ids = sorted(dispatcher.valid_metas.keys())

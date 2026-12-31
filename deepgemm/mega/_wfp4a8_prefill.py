@@ -132,9 +132,8 @@ def validate_forward(sym_buffer, l1_weights, l2_weights, fast_math, tokens, tact
                              "preprocessing, fast_math and no manual launch overrides")
         return False
 
-    # Offline tables measure single-plane Packed8. A user-pinned tactic
-    # still applies to a two-plane buffer when its kernel is compatible.
-    return l1_weights.dim() != 6 or pinned
+    # The same buffer may serve layers with different weight layouts.
+    return True
 
 
 def launch(native, sym_buffer, args, kernel_handle, launch_config):

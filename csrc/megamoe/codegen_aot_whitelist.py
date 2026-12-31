@@ -46,6 +46,7 @@ TRAIT_PACK_FUSED = TRAIT_PACK_SCATTER | TRAIT_FUSE_COMPLETION
 
 # Mirror wfp4a8::prefill_traits in core/mega_moe_contract.h.
 WFP4A8_PREFILL_VARIANTS = {"generic": 0, "matrix": 2, "overlap": 3}
+WFP4A8_WEIGHT_CACHE = 1 << 5
 WFP4A8_COMBINE_SHIFT = 6
 WFP4A8_COMBINE_TYPES = {"int8": 0, "fp8": 1, "bf16": 2}
 
@@ -54,6 +55,12 @@ WFP4A8_PREFILL_TRAITS = {
     for name, variant in WFP4A8_PREFILL_VARIANTS.items()
     for dtype, combine in WFP4A8_COMBINE_TYPES.items()
 }
+
+WFP4A8_PREFILL_TRAITS.update({
+    f"cache_{suffix}": traits | WFP4A8_WEIGHT_CACHE
+    for suffix, traits in WFP4A8_PREFILL_TRAITS.items()
+    if not suffix.startswith("generic_") and not suffix.endswith("_bf16")
+})
 
 WFP4A8_PREFILL_DEFAULT_ID = "wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256"
 

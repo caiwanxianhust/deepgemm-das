@@ -26,20 +26,20 @@ struct PrefillOptions {
         return grid || dispatch_shards || prepull_experts || pull_ctas;
     }
 
-    int l1_ngroup(int ih, int tokens) const {
-        const int tiles = ih / 256;
-        return ngroup.value_or(tiles % 4 == 0 && tokens >= 2048 ? 4 : 1);
-    }
-
-    int checked_ngroup(int ih, int tokens) const;
+    int checked_ngroup(int ih) const;
     int checked_grid(int default_grid) const;
 };
 
 // Only the current W8 implementations require this combination. A manual
 // launch override opts out unless W8 was explicitly requested.
-inline bool accepts_w8_options(const PrefillOptions& options, int ih, int capacity) {
-    const bool use_w8 = options.eight_waves.value_or(!options.has_launch_override());
-    return options.scheduler && options.cached_control && use_w8 && options.l1_ngroup(ih, capacity) == 1;
+inline bool use_w8(const PrefillOptions& options) {
+    return options.scheduler && options.cached_control &&
+           options.eight_waves.value_or(!options.has_launch_override());
+}
+
+// Older shapes allow an explicit group override to request Generic (e.g. NG3).
+inline bool accepts_w8_options(const PrefillOptions& options) {
+    return use_w8(options) && options.ngroup.value_or(1) == PrefillTileBase::kL1NGroup;
 }
 
 struct PrefillSchedule {
@@ -141,7 +141,7 @@ constexpr bool standard_capacity(int capacity) {
 
 enum class PrefillSchedules { StandardOnly, WithOverlap };
 
-using OptionsFn = bool (*)(const PrefillOptions&, int ih, int capacity);
+using OptionsFn = bool (*)(const PrefillOptions&);
 using VariantFn = PrefillVariant (*)(const PrefillLoad&, PrefillVariant);
 using ScheduleFn = PrefillSchedule (*)(const PrefillLoad&, PrefillVariant);
 
@@ -196,7 +196,8 @@ inline constexpr PrefillModel kPrefillModels[] = {
     prefill_model<V41EP4>(PrefillSchedules::WithOverlap, fits_return_rows<V41EP4>, accepts_w8_options, v41_ep4),
     prefill_model<E192EP4>(PrefillSchedules::WithOverlap, fits_return_rows<E192EP4>, accepts_w8_options, v41_ep4),
     prefill_model<DSparkEP8>(PrefillSchedules::WithOverlap, standard_capacity, accepts_w8_options, dspark_ep8),
-    prefill_model<V42EP8>(PrefillSchedules::StandardOnly, standard_capacity, accepts_w8_options, v42_ep8),
+    // V4.2 fixes NG1. A conflicting override must not silently force Generic.
+    prefill_model<V42EP8>(PrefillSchedules::StandardOnly, fits_return_rows<V42EP8>, use_w8, v42_ep8),
 };
 
 constexpr const PrefillModel* find_prefill_model(int topk, int hidden, int ih, int epr, int ranks) {

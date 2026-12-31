@@ -17,7 +17,6 @@
 
 namespace deep_gemm::mega::wfp4a8 {
 
-inline constexpr uint32_t kW8MergedTailRows = 16;
 template <bool kTuneV41 = false>
 __host__ __device__ constexpr uint32_t wfp4a8_ten_count(uint32_t rows) {
     if constexpr (kTuneV41) return 0u;
@@ -97,9 +96,12 @@ template <uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
           uint32_t L2_SHAPE_N, uint32_t L2_SHAPE_K,
           uint32_t kExpertsPerLaneCap,
           uint32_t kL1NGroup, bool kShareSchedulerTables,
-          uint32_t kPairedMBlocks = 0, bool kL2LargeMFirst = false, bool kFoldTickets = false,
+          uint32_t kPairedRows = 0, bool kL2LargeMFirst = false, bool kFoldTickets = false,
           bool kTuneV41 = false>
 struct MegaMoEScheduler {
+    // Use the same row limit for ticket counts, valid_m and Pull layout.
+    static constexpr uint32_t kPairedMBlocks = kPairedRows / BLOCK_M;
+    static constexpr uint32_t kMergedTailRows = kPairedRows % BLOCK_M;
     static constexpr bool kPairPreemptM = kPairedMBlocks != 0;
     // Compile-time constants from shapes
     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
@@ -328,7 +330,7 @@ struct MegaMoEScheduler {
     __device__ __forceinline__ MTile resolve_m_tile(uint32_t m_blk) const {
         const uint32_t valid = [&] {
             if constexpr (kPairPreemptM)
-                return __builtin_amdgcn_readfirstlane(get_valid_paired_m<kW8MergedTailRows>());
+                return __builtin_amdgcn_readfirstlane(get_valid_paired_m<kMergedTailRows>());
             else
                 return get_valid_m();
         }();
@@ -384,10 +386,10 @@ struct MegaMoEScheduler {
                     constexpr uint32_t kPairRows = kPairedMBlocks * BLOCK_M;
                     const uint32_t remainder = rows % kPairRows;
                     const bool merged_tail = rows > kPairRows && remainder > 0 &&
-                                             remainder <= kW8MergedTailRows;
+                                             remainder <= kMergedTailRows;
                     pair_inclusive -= static_cast<uint32_t>(merged_tail);
                     if constexpr (kFoldTickets) {
-                        static_assert(kPairRows == 128 && !kL2LargeMFirst && kW8MergedTailRows == 16);
+                        static_assert(kPairRows == 128 && !kL2LargeMFirst && kMergedTailRows == 16);
                         pair_inclusive -= static_cast<uint32_t>(wfp4a8_fold_width(rows) != 0u);
                         const uint32_t wide = wfp4a8_ten_count<kTuneV41>(rows);
                         if (wide) pair_inclusive = wide;

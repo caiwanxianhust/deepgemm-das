@@ -83,6 +83,7 @@ std::string format_kernel_id(const KernelDescriptor& d) {
         oss << "_mix4";
     }
     if (d.schedule == ExecSchedule::WFP4A8_PREFILL) {
+        if (wfp4a8::descriptor_uses_cache(d)) oss << "_cache";
         oss << "_" << wfp4a8::variant_name(wfp4a8::descriptor_variant(d))
             << "_" << wfp4a8::combine_name(wfp4a8::descriptor_combine(d));
     } else if ((d.traits & kTraitPackFused) == kTraitPackFused) {
@@ -200,7 +201,9 @@ KernelDescriptor parse_kernel_id(std::string_view kernel_id) {
         if (variant == wfp4a8::PrefillVariant::Generic && d.total_warps != 4 &&
             combine != wfp4a8::CombineType::Bf16)
             throw std::invalid_argument("Quantized generic Prefill requires four waves");
-        d.traits = wfp4a8::prefill_traits(variant, combine);
+        const bool cache = tokens[end - 1] == "cache";
+        if (cache) --end;
+        d.traits = wfp4a8::prefill_traits(variant, combine, cache);
     }
     // Optional tail tokens
     for (size_t i = 5; i < end; ++i) {
@@ -519,6 +522,7 @@ pybind11::dict launch_config_to_dict(const LaunchConfig& cfg) {
 void add_prefill_metadata(pybind11::dict& out, const KernelDescriptor& d) {
     const auto variant = wfp4a8::descriptor_variant(d);
     out["variant"]       = wfp4a8::variant_name(variant);
+    out["weight_cache"]  = wfp4a8::descriptor_uses_cache(d);
     out["input_layout"]  = wfp4a8::input_layout(variant);
     out["return_format"] = wfp4a8::combine_name(wfp4a8::descriptor_combine(d));
 }

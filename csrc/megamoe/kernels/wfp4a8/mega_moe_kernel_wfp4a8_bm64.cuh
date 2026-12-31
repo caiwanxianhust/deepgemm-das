@@ -46,7 +46,7 @@ using PrefillInput = std::conditional_t<Problem::kTopK == 0, GenericPrefillInput
 
 // As in Decode, Problem describes the model and Tile describes the specialization.
 // The second launch bound is a compiler hint, independent of the runtime grid.
-template <typename Problem, typename Tile, bool kCache = false>
+template <typename Problem, typename Tile>
 __global__ __launch_bounds__(Tile::kNumThreads, Tile::kTotalWarps == 8 ? 4 : 1)
 void mega_moe_wfp4a8_kernel_bm64(
     hip_bfloat16* y,
@@ -69,7 +69,7 @@ void mega_moe_wfp4a8_kernel_bm64(
     uint32_t num_dispatch_ctas,
     bool use_cached_local_control, PrefillInput<Problem> input)
 {
-    using Traits = KernelTraits<Problem, Tile, kCache>;
+    using Traits = KernelTraits<Problem, Tile>;
     using Layout = typename Traits::Layout;
     using Lds = GemmLdsLayout<Problem, Tile, Traits>;
     constexpr bool kDynamic = Traits::kDynamic;
@@ -246,7 +246,7 @@ void mega_moe_wfp4a8_kernel_bm64(
         BLOCK_M, BLOCK_N, BLOCK_K,
         2 * Problem::kIH, Problem::kHidden,
         Problem::kHidden, Problem::kIH,
-        kW4A8ExpertsPerLaneCap, kL1NGroup, kShareSchedulerTables, Traits::kPairedMBlocks,
+        kW4A8ExpertsPerLaneCap, kL1NGroup, kShareSchedulerTables, Traits::kPairedRows,
         /*kL2LargeMFirst=*/false,
         kFoldRows, kFastM144>;
     watchdog_mark<kWatchdog>(watchdog, 4);
@@ -826,12 +826,12 @@ void mega_moe_wfp4a8_kernel_bm64(
                 pend_dst[k] = dst[k];
             }
             if constexpr (matrix_pull) {
-                // M128 and M144 both take K8 order. A non-initial final
-                // 1..16 rows belong to the preceding merged ticket.
+                // Wide tiles read K8. Only a merged tail inherits the
+                // preceding tile's layout. A separate short tile is linear.
                 const uint32_t total = rows_in_expert;
                 const uint32_t left = total - (token_idx_in_expert / 128) * 128;
                 pending_matrix = left > 80 ||
-                    (token_idx_in_expert >= 128 && left <= kW8MergedTailRows);
+                    (token_idx_in_expert >= 128 && left <= Scheduler::kMergedTailRows);
                 if constexpr (kFoldRows) {
                     const uint32_t d = wfp4a8_fold_width(total);
                     if (d != 0u || wfp4a8_ten_count<kFastM144>(total) != 0u)

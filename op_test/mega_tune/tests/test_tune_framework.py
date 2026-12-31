@@ -104,7 +104,7 @@ def _prefill_id(bucket, fmt="fp8"):
     return f"wfp4a8_prefill.m64k64_n512x512_w8_s2_c2_g256_{variant}_{fmt}"
 
 
-def _prefill_dispatcher(root, cap=1024, bucket=1024, fmt="fp8"):
+def _prefill_dispatcher(root, cap=1024, bucket=1024, fmt="fp8", *, extra_metas=None):
     contract = resolve_init_contract("wfp4a8", num_max_tokens_per_rank=cap, decode=False)
     return MegaMoeDispatcher(
         contract=contract, arch=ARCH, num_cus=64,
@@ -115,7 +115,7 @@ def _prefill_dispatcher(root, cap=1024, bucket=1024, fmt="fp8"):
             _prefill_id(b, dtype): dict(handle=i, bm=64, ctas_per_cu=2,
                                         input_layout="k8", return_format=dtype)
             for i, (b, dtype) in enumerate(itertools.product((1024, 8192), ("fp8", "int8", "bf16")))
-        },
+        } | (extra_metas or {}),
         build_launch_config=lambda mode, launch, layout: (mode, launch, layout),
         config_root=root,
     )
@@ -439,6 +439,32 @@ class TestTuneFramework(unittest.TestCase):
             _write_csv(csv_path, rows + [dict(rows[-1], input_bucket=1024)])
             with self.assertRaisesRegex(ValueError, "Conflicting input buckets"):
                 aggregate_csv(csv_path, root)
+
+    def test_prefill_weight_cache(self):
+        ctx = dict(num_cus=64, capacity=1024, input_bucket=1024, buffer_layout=WFP4A8_PREFILL,
+                   return_format="fp8", l1_ngroup=1)
+        plain = _prefill_id(1024)
+        cached = plain.replace("_matrix", "_cache_matrix")
+        meta = dict(handle=9, bm=64, ctas_per_cu=2, input_layout="k8", return_format="fp8", weight_cache=True)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / "raw.csv"
+            _write_csv(path, [_make_row(512, kid, score, **ctx)
+                              for kid, score in (("__cpp_heuristic__", 1.), (cached, .8), (plain, .9))])
+            case = {"input_layout": "k8", "kernel_ids": [plain, cached]}
+            path.with_suffix(".meta.json").write_text(json.dumps({"prefill_cases": {"test_case": case}}))
+            table, = aggregate_csv(path, root)
+            disp = _prefill_dispatcher(root, extra_metas={cached: meta})
+            # Adjacent layers may share a SymmBuffer but use different weights.
+            for dual in (False, True, False):
+                self.assertEqual(disp.select(475, prefill_cache=dual).kernel_id, cached if dual else plain)
+            self.assertEqual(_prefill_dispatcher(root).select(512).kernel_id, plain)
+            doc = json.loads(table.read_text())
+            del doc["buckets"]["512"]["fallbacks"]
+            table.write_text(json.dumps(doc))
+            disp = _prefill_dispatcher(root, extra_metas={cached: meta})
+            self.assertEqual(disp.select(512).kernel_handle, -1)
+            self.assertEqual(disp.select(512, prefill_cache=True).kernel_id, cached)
 
     def test_prefill_upper_bucket(self):
         ctx = dict(num_cus=64, capacity=8192, input_bucket=8192, buffer_layout=WFP4A8_PREFILL,
@@ -1004,9 +1030,9 @@ class TestTuneFramework(unittest.TestCase):
 
             # A kernel ID describes a tile, so verify the complete problem key too.
             handles = set()
-            for shape, count in (((6, 5120, 2304, 48, 8), 6), ((6, 5120, 2304, 96, 4), 6),
-                                 ((6, 5120, 2304, 48, 4), 6), ((3, 5120, 2304, 48, 8), 6),
-                                 ((8, 6144, 2048, 32, 8), 3), ((4, 4096, 2048, 32, 8), 12)):
+            for shape, count in (((6, 5120, 2304, 48, 8), 10), ((6, 5120, 2304, 96, 4), 10),
+                                 ((6, 5120, 2304, 48, 4), 10), ((3, 5120, 2304, 48, 8), 6),
+                                 ((8, 6144, 2048, 32, 8), 4), ((4, 4096, 2048, 32, 8), 12)):
                 metas = _C.list_mega_moe_kernels(
                     "fp8_e4m3", "fp4_e2m1_packed", "hipc_n32_tile256_bf8", WFP4A8_PREFILL,
                     *shape, NUM_CUS,
@@ -1016,8 +1042,12 @@ class TestTuneFramework(unittest.TestCase):
                     key = tuple(m[k] for k in ("topk", "hidden", "ih", "epr", "nr"))
                     self.assertEqual(key, (0,) * 5 if count == 12 else shape)
                     self.assertEqual(m["spec_hash"], _cg_mod.hash_kernel_id(kid))
+                    self.assertEqual(m["weight_cache"], "_cache_" in kid)
+                    if m["weight_cache"]:
+                        self.assertIn(m["return_format"], ("fp8", "int8") if shape[0] == 6 else ("fp8",))
+                        self.assertIn(kid.replace("_cache_", "_"), metas)
                     handles.add(m["handle"])
-            self.assertEqual(len(handles), 39)
+            self.assertEqual(len(handles), 52)
             _C.build_mega_moe_launch_config("wfp4a8", dict(prepull_experts=0, pull_ctas=0), WFP4A8_PREFILL)
             with self.assertRaises(RuntimeError):
                 _C.build_mega_moe_launch_config("wfp4a8", dict(prepull_experts=3), WFP4A8_PREFILL)

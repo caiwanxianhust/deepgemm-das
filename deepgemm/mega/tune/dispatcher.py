@@ -173,6 +173,9 @@ class MegaMoeDispatcher:
         # 3. Check environment overrides (DG_MEGA_TACTIC > legacy env > JSON tables).
         self._pinned_tactic = self._resolve_env_override() if self.valid_metas or self._is_prefill else None
         self._tables: List[Tuple[str, str, str, List[float], Dict[float, Optional[MoeTactic]]]] = []
+        # Only Prefill buckets whose winner requires a second weight plane
+        # need a separate compact choice. Resolve both before Graph capture.
+        self._prefill_compact: Dict[Tuple[str, int], Optional[MoeTactic]] = {}
         if self.valid_metas and self._pinned_tactic is None:
             self._load_candidate_tables(
                 arch, self.num_cus, contract,
@@ -403,7 +406,8 @@ class MegaMoeDispatcher:
                 paths.append((source, base_legacy / f"{stem}{suffix}.json"))
         return paths
 
-    def _resolve_bucket_entry(self, item: Dict[str, Any], source: str) -> Optional[MoeTactic]:
+    def _resolve_bucket_entry(self, item: Dict[str, Any], source: str, *,
+                              compact: bool = False) -> Optional[MoeTactic]:
         """Walk primary -> fallbacks and return the first compiled & legal MoeTactic.
 
         An explicit ``mode == "cpp_fallback"`` entry resolves to a sentinel
@@ -424,6 +428,8 @@ class MegaMoeDispatcher:
                 return MoeTactic(kernel_id="", source=f"{source}_fb{idx}_cpp_fallback")
             kid = cand.get("kernel_id", "")
             if not isinstance(kid, str) or not kid:
+                continue
+            if compact and self.valid_metas.get(kid, {}).get("weight_cache"):
                 continue
             launch = cand.get("launch", {})
             if launch is None:
@@ -523,6 +529,11 @@ class MegaMoeDispatcher:
                     # so select() falls through to the next table instead of clamping
                     # to a neighboring bucket in this table.
                     bucket_map[key] = tactic
+                    if (self._is_prefill and tactic and tactic.kernel_id
+                            and self.valid_metas[tactic.kernel_id].get("weight_cache")):
+                        self._prefill_compact[str(path), key] = self._resolve_bucket_entry(
+                            item, source=source, compact=True
+                        )
                     if tactic is not None:
                         has_any_valid = True
                 if has_any_valid:
@@ -546,7 +557,8 @@ class MegaMoeDispatcher:
         base_tokens = num_tokens if self._cfg_actual else self.num_max_tokens_per_rank
         return float(base_tokens) * self.tok2exp
 
-    def select(self, num_tokens: int, tokens_all_ranks: int = -1) -> MoeTactic:
+    def select(self, num_tokens: int, tokens_all_ranks: int = -1, *,
+               prefill_cache: bool = False) -> MoeTactic:
         if self._pinned_tactic is not None:
             return self._pinned_tactic
 
@@ -561,6 +573,8 @@ class MegaMoeDispatcher:
                     continue
                 sel_key = keys[idx]
                 tactic = bucket_map[sel_key]
+                if not prefill_cache and self._prefill_compact:
+                    tactic = self._prefill_compact.get((_path_str, sel_key), tactic)
             else:
                 expected = self.compute_expected(num_tokens, tokens_all_ranks, empty_policy)
                 idx = bisect_left(keys, expected - 1e-5)

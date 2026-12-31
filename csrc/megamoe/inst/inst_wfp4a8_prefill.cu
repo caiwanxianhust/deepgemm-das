@@ -25,10 +25,10 @@ static_assert(wfp4a8::kPrefillMaxShards == wfp4a8::kW4A8Bm64L2TileCtas);
 
 // All return formats share the prepare + fused launch sequence. The scheduler
 // claims shards dynamically, so only one CTA needs to fit per CU.
-template <typename Problem, typename Tile, bool kCache>
-void launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan,
-                      bool cached, hipStream_t stream) {
-    const auto kernel = &wfp4a8::mega_moe_wfp4a8_kernel_bm64<Problem, Tile, kCache>;
+template <typename Problem, typename Tile>
+void launch_bm64(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan,
+                 bool cached_control, hipStream_t stream) {
+    const auto kernel = &wfp4a8::mega_moe_wfp4a8_kernel_bm64<Problem, Tile>;
     const int experts = args.num_experts_per_rank * args.num_ranks;
     const size_t smem = wfp4a8::prefill_smem_bytes(experts);
     const int occ = cached_max_active_blocks_per_cu(
@@ -47,7 +47,7 @@ void launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& pla
     wfp4a8::launch_wfp4a8_prepare<prepare>(
         args.sym_buffer, args.local_buffer, args.num_ranks, experts,
         args.num_max_tokens_per_rank, shape.topk, shape.hidden, shape.ih,
-        cached, stream, args.l2_weights_scale,
+        cached_control, stream, args.l2_weights_scale,
         args.rank_idx, args.num_tokens,
         wfp4a8::kDispatchInPrepare<Problem, Tile> ? plan.dispatch_shards : 0);
     const hipError_t err = hipGetLastError();
@@ -65,20 +65,7 @@ void launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& pla
         args.rank_idx, args.num_experts_per_rank, args.num_ranks, args.num_tokens,
         args.num_max_tokens_per_rank, args.activation_clamp, args.fast_math,
         plan.prepull_experts, plan.pull_ctas, plan.dispatch_shards,
-        cached, input);
-}
-
-template <typename Problem, typename Tile>
-void launch_bm64(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan,
-                 bool cached, hipStream_t stream) {
-    // "cached" selects the shared control path, independently of weight layout.
-    if constexpr (wfp4a8::KernelTraits<Problem, Tile, true>::kHasCacheReader) {
-        // Below 2K tokens the unpacked plane costs more to read than it saves.
-        if (args.prefill->two_planes && args.num_tokens >= 2048) {
-            return launch_bm64_impl<Problem, Tile, true>(args, plan, cached, stream);
-        }
-    }
-    launch_bm64_impl<Problem, Tile, false>(args, plan, cached, stream);
+        cached_control, input);
 }
 
 template <typename Problem, typename Tile>
@@ -131,6 +118,7 @@ struct Wfp4a8PrefillWrapper {
     static bool supports_runtime(const MegaMoeTensorArgs& args, const LaunchConfig& rt, int cus) {
         if (!args.prefill || args.prefill_input == PrefillInputKind::Unset ||
             args.num_tokens < 0 || args.num_tokens > args.num_max_tokens_per_rank) return false;
+        if (Tile::kWeightCache && !args.prefill->two_planes) return false;
         const bool preprocessed = args.prefill_input != PrefillInputKind::ManualLinear;
         if constexpr (Problem::kNR == 0) {
             return wfp4a8::empty_prefill_launch(rt) &&
@@ -215,14 +203,24 @@ void register_generic_prefill(KernelRegistry& reg) {
     register_one_prefill_tile<Generic, Wfp4a8PrefillW4TileSpec<4, C>>(reg);
 }
 
+// A handle identifies one device entry for both resource queries and launch.
+// A two-plane deployment can also run any ordinary tile from plane zero.
+template <typename Problem, PrefillVariant V, CombineType C>
+void register_prefill_variant(KernelRegistry& reg) {
+    using Tile = Wfp4a8PrefillTileSpec<V, C>;
+    register_one_prefill_tile<Problem, Tile>(reg);
+    if constexpr (wfp4a8::KernelTraits<Problem, Tile>::kHasCacheReader)
+        register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<V, C, true>>(reg);
+}
+
 // Take the problem key and tile family from the same list used by Host.
 template <CombineType C, size_t I>
 void register_prefill_model(KernelRegistry& reg) {
     constexpr auto& m = wfp4a8::kPrefillModels[I];
     using Problem = ProblemSpec<m.topk, m.hidden, m.ih, m.epr, m.ranks>;
-    register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<PrefillVariant::Standard, C>>(reg);
+    register_prefill_variant<Problem, PrefillVariant::Standard, C>(reg);
     if constexpr (m.schedules == wfp4a8::PrefillSchedules::WithOverlap)
-        register_one_prefill_tile<Problem, Wfp4a8PrefillTileSpec<PrefillVariant::Overlap, C>>(reg);
+        register_prefill_variant<Problem, PrefillVariant::Overlap, C>(reg);
 }
 
 template <CombineType C, size_t... I>

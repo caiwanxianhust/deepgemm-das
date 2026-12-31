@@ -461,17 +461,20 @@ constexpr const char* input_layout(PrefillVariant v) {
     return v == PrefillVariant::Generic ? "" : kPrefillInputLayout;
 }
 
-// Two independent two-bit fields. Mirror in codegen_aot_whitelist.py.
+// Prefill variant [4:3], weight cache [5], return format [7:6]. Mirror in codegen_aot_whitelist.py.
 constexpr uint32_t kVariantShift = 3;
+constexpr uint32_t kWeightCache = 1u << 5;
 constexpr uint32_t kCombineShift = 6;
 constexpr uint32_t kCombineMask = 3u << kCombineShift;
 
-constexpr uint32_t prefill_traits(PrefillVariant variant, CombineType combine) {
+constexpr uint32_t prefill_traits(PrefillVariant variant, CombineType combine, bool cache = false) {
     if ((variant != PrefillVariant::Generic && variant != PrefillVariant::Standard &&
          variant != PrefillVariant::Overlap) || combine < CombineType::Int8 ||
         combine > CombineType::Bf16)
         throw std::invalid_argument("Invalid WFP4A8 Prefill variant or return format");
-    return (static_cast<uint32_t>(variant) << kVariantShift) |
+    if (cache && (variant == PrefillVariant::Generic || combine == CombineType::Bf16))
+        throw std::invalid_argument("Prefill weight cache requires a quantized specialization");
+    return (cache ? kWeightCache : 0u) | (static_cast<uint32_t>(variant) << kVariantShift) |
            (static_cast<uint32_t>(combine) << kCombineShift);
 }
 
@@ -479,9 +482,13 @@ constexpr PrefillVariant descriptor_variant(const KernelDescriptor& desc) {
     return static_cast<PrefillVariant>((desc.traits >> kVariantShift) & 3u);
 }
 
+constexpr bool descriptor_uses_cache(const KernelDescriptor& desc) {
+    return (desc.traits & kWeightCache) != 0;
+}
+
 constexpr CombineType descriptor_combine(const KernelDescriptor& desc) {
     const auto combine = static_cast<CombineType>((desc.traits & kCombineMask) >> kCombineShift);
-    if (desc.traits != prefill_traits(descriptor_variant(desc), combine))
+    if (desc.traits != prefill_traits(descriptor_variant(desc), combine, descriptor_uses_cache(desc)))
         throw std::invalid_argument("Invalid WFP4A8 Prefill descriptor traits");
     return combine;
 }
@@ -492,14 +499,14 @@ struct PrefillTileBase : BaseGemmTileSpec<64, 64, 512, 512, 8, 2, 2> {
     static constexpr uint32_t kL1NGroup = 1;
     static constexpr bool kFastFp4Activation = true;
 
-    static constexpr KernelDescriptor make_descriptor(PrefillVariant variant, CombineType combine) {
+    static constexpr KernelDescriptor make_descriptor(PrefillVariant variant, CombineType combine, bool cache = false) {
         return {
             ExecSchedule::WFP4A8_PREFILL,
             kBM, kBK, kL1BN, kL2BN,
             kTotalWarps, kTotalWarps, kTotalWarps,
             kPipeStage, kPipeStage, kCTAsPerCU, 0,
             256 * kL1NGroup, L1TailMode::STANDARD,
-            prefill_traits(variant, combine),
+            prefill_traits(variant, combine, cache),
         };
     }
 };
@@ -507,6 +514,7 @@ struct PrefillTileBase : BaseGemmTileSpec<64, 64, 512, 512, 8, 2, 2> {
 // Generic registration and runtime lookup share the same descriptor.
 struct PrefillW4TileBase : BaseGemmTileSpec<64, 64, 512, 512, 4, 2, 3> {
     static constexpr auto kVariant = PrefillVariant::Generic;
+    static constexpr bool kWeightCache = false;
     static constexpr bool kOverlapCombine = false;
     static constexpr bool kFastFp4Activation = false;
 
@@ -523,12 +531,14 @@ struct PrefillW4TileBase : BaseGemmTileSpec<64, 64, 512, 512, 4, 2, 3> {
 };
 }  // namespace wfp4a8
 
-template <wfp4a8::PrefillVariant Variant, wfp4a8::CombineType C = wfp4a8::CombineType::Fp8>
+template <wfp4a8::PrefillVariant Variant, wfp4a8::CombineType C = wfp4a8::CombineType::Fp8,
+          bool WeightCache = false>
 struct Wfp4a8PrefillTileSpec : wfp4a8::PrefillTileBase {
     static constexpr auto kVariant = Variant;
+    static constexpr bool kWeightCache = WeightCache;
     static constexpr bool kOverlapCombine = Variant == wfp4a8::PrefillVariant::Overlap;
     static constexpr auto kCombineType = C;
-    static constexpr KernelDescriptor kDesc = make_descriptor(Variant, C);
+    static constexpr KernelDescriptor kDesc = make_descriptor(Variant, C, WeightCache);
     static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
 };
 

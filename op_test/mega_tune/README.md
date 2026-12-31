@@ -130,7 +130,11 @@ test -f "$table" && DG_MEGA_CONFIG="$table" python3 -m deepgemm.mega.tune inspec
 ```
 
 - YAML 每个 case 可指定 `capacity`，省略时取最大 T。向上对齐至 64 后校验所有 T。每个容量用不同的 case 名。`raw_results.meta.json` 记录各 case 的容量、输入布局、回传格式、已编译候选和空 rank 检查选项。Prefill 预处理统一写入 K8。共享 CSV 的 `input_bucket` 仅标记初始化时的首选调度，1024 对应常规调度（ID 保留 `matrix`），8192 对应 L2 与 Combine 重叠（`overlap`）。同一回传格式下，各模型已注册的调度共同参与选优。GEMM 按实际有效行数选择分块。旧 `m80` 表需要重新调优。
-- 使用原始 FP4 编码和通道级 FP32 缩放因子，在计时前调用 `transform_weights_for_mega_moe(..., mode="wfp4a8", tile256=True)` 生成单平面 Packed8 权重。V4.2 EP8 容量达到 2048 时默认初始化选择 NG4 的通用路径。调优表只在满足 NG1 特化条件时可用。分别验证强制 NG1 的特化回放和无环境覆盖的默认执行，避免在统一调优进程外全局设置 NG1 影响自动选路。
+- V4.2 EP8 特化固定使用 NG1，允许不设置 `W4A8_L1_NGROUP` 或显式设为 1。命中特化时设置 NG4 会报错。
+- WFP4A8 Prefill Generic 默认使用 NG1（每 256 列一组），与实际 token 数无关。可用 `W4A8_L1_NGROUP` 显式指定 1 至 4，要求 IH 能被 `256 × NGROUP` 整除。
+- 传入原始 FP4 编码和通道级 FP32 缩放因子，在初始化时调用 `transform_weights_for_mega_moe(..., mode="wfp4a8", tile256=True)` 生成 Packed8 权重。默认只分配原始权重。显存允许时，可传入 `wfp4a8_prefill_cache=True`，额外常驻一个等大的权重平面，保存后四个 wave 使用的预展开 BF8 片段。V4.2 EP8、V4.1 EP8、V4.1 EP4 每层每卡分别增加 576、810、1620 MiB，不含转换时的临时空间。
+- 若当前形状有可用的缓存实例，离线调优在计时前打包双平面权重。普通实例读平面 0，ID 中带 `_cache_` 的实例在大分块上同时使用平面 1。V4.2 EP8 支持 FP8 缓存实例，V4.1 支持 FP8、INT8。BF16 始终读取原始权重。`--cache-mode` 只控制计时前的硬件缓存状态。
+- 运行时同一 SymmBuffer 可以服务不同层。Dispatcher 按本次权重选择同一桶内的合法候选，单平面跳过缓存实例，双平面可以使用两类实例。显式指定缓存实例须传入双平面权重。没有合法表项时，C++ 对已打包双平面且 T ≥ 2048 的特化优先查找缓存实例，其他情况使用原始权重。旧的单平面表仍会选择普通实例，如需比较两种读取方式请重新调优。
 - Runner 固定 NG1，使用 Prefill CI 的分组 FP8 参考。先在均衡输入上逐 rank 校验有限值、余弦 ≥ 0.999 和相对 L2 ≤ 0.03。再对均衡与热点两种路由计时，分数为 0.6 × 均衡中位数 + 0.4 × 热点中位数。快速筛选、Stage 1 和 Stage 2 的 Graph 均捕获一次预处理和一次前向，包含 Prepare、通信、GEMM 与 Combine。C++ 默认与候选使用相同口径。权重打包、Graph 捕获和冷缓存清理不计时。成功行必须有 `includes_preprocess=1`。请用新目录调优，旧成绩不能用于续调或重新聚合。`--check-rank-imbalance` 在写入 OK 之前检查每个候选在含空 rank 的输入上有无 NaN 或 Inf，失败与超时的候选不参与选优。
 - Stage 2 搜索 `num_dispatch_ctas` 以及成对的 `prepull_experts`、`pull_ctas`。省略该对参数使用本档默认值，0/0 关闭预拉取。运行前清除 `W4A8_GRID`、`W4A8_NDISP`、`W4A8_WFP4A8_W8`、`W4A8_L1_PREPULL_EXPERTS` 和 `W4A8_L1_PULL_SMS` 等手动覆盖。
 - 配置按容量、拓扑、CU 与回传格式隔离。FP8 沿用 `_CU64.json`，INT8 和 BF16 分别以 `_CU64_int8.json` 和 `_CU64_bf16.json` 结尾。在同一容量内按本地实际行数 T 向上查找首个不小于 T 的桶。例如表中相邻桶为 3584 和 4096 时，3721 复用 4096 的配置，实际仍处理 3721 行。未指定的启动参数由 C++ 按实际 T 补齐。零行、超过末桶、元数据不匹配、显式回退或该桶无合法候选时走同阶段 C++ 默认，不跨桶搜索。建议将容量本身列入调优点。发布前另测含预处理的完整前向并核对各 rank 的派发。

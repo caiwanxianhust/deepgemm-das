@@ -86,6 +86,48 @@ void check_prefill_topology() {
         return select_prefill({ep, epr}, 4096, 6, 5120, 2304, cus, options, registry);
     };
 
+    using Standard = Wfp4a8PrefillTileSpec<PrefillVariant::Standard, CombineType::Bf16>;
+    auto select42 = [&](int cap, std::optional<bool> specialized = std::nullopt) {
+        return select_prefill({8, 32}, cap, 8, 6144, 2048, 64, options, registry, specialized).path;
+    };
+    assert(select42(8192) == PrefillPath::Generic);
+    add(make_kernel_meta<Wfp4a8PrefillContract, V42EP8, Standard>(kCuMask64Or72));
+    for (int cap : {64, 128, 384, 768, 1024, 1536, 2048, 3072, 8192, 14336}) {
+        assert(select42(cap) == PrefillPath::Specialized);
+        options.ngroup = 1;
+        assert(select42(cap) == PrefillPath::Specialized);
+        options.ngroup.reset();
+    }
+    options.ngroup = 4;
+    for (auto path : {std::optional<bool>{}, std::optional<bool>{true}}) {
+        try {
+            select42(1536, path);
+            assert(false && "NG4 must not bypass the G256 specialization");
+        } catch (const std::runtime_error& e) {
+            assert(std::string(e.what()).find("W4A8_L1_NGROUP") != std::string::npos);
+        }
+    }
+    assert(select42(8192, false) == PrefillPath::Generic);
+    assert(select42(1536, false) == PrefillPath::Generic);
+    assert(options.checked_ngroup(2048) == 4);
+    options.ngroup.reset();
+    assert(options.checked_ngroup(2048) == 1);
+    for (int group : {1, 2, 3, 4}) {
+        options.ngroup = group;
+        assert(options.checked_ngroup(3072) == group);
+    }
+    // IH=2048 has eight L1 tiles, so NG3 cannot partition it.
+    for (int group : {-1, 0, 3, 5}) {
+        options.ngroup = group;
+        try {
+            options.checked_ngroup(2048);
+            assert(false && "Invalid Generic NGROUP accepted");
+        } catch (const std::runtime_error& e) {
+            assert(std::string(e.what()).find("W4A8_L1_NGROUP") != std::string::npos);
+        }
+    }
+    options.ngroup.reset();
+
     using Shape = ProblemSpec<6, 5120, 2304>;
     using EP4 = ProblemSpec<6, 5120, 2304, 96, 4>;
     using Tile = Wfp4a8PrefillTileSpec<PrefillVariant::Overlap, CombineType::Bf16>;
@@ -136,11 +178,11 @@ void check_prefill_topology() {
     // A new implementation can opt into a different set of launch options.
     constexpr auto ep2 = prefill_model<ProblemSpec<6, 5120, 2304, 96, 2>>(
         PrefillSchedules::WithOverlap, standard_capacity,
-        [](const PrefillOptions& opts, int ih, int cap) { return opts.l1_ngroup(ih, cap) == 3; });
+        [](const PrefillOptions& opts) { return opts.ngroup == 3; });
     PrefillOptions alternate;
     alternate.ngroup = 3;
-    assert(ep2.accepts_options(alternate, ep2.ih, 4096));
-    assert(!ep4.accepts_options(alternate, ep4.ih, 4096));
+    assert(ep2.accepts_options(alternate));
+    assert(!ep4.accepts_options(alternate));
     assert(!find_prefill_model(6, 5120, 2304, 96, 2));
     const auto other = resolve_prefill_plan(ep2, 1024, 4096, 64, {});
     assert(!other.prepull_experts && !other.pull_ctas);
@@ -211,7 +253,13 @@ void check_prefill_plans() {
     assert(v41.preferred(512, 80) == V::Generic);
     assert(find_prefill_model(3, 5120, 2304, 48, 8)->preferred(2048, 72) == V::Standard);
     assert(find_prefill_model(3, 5120, 2304, 48, 8)->preferred(3072, 72) == V::Generic);
-    assert(find_prefill_model(8, 6144, 2048, 32, 8)->preferred(8192, 64) == V::Standard);
+    const auto& v42 = *find_prefill_model(8, 6144, 2048, 32, 8);
+    constexpr int max_rows42 = UINT32_MAX / (8 * CombineLayout<CombineType::Int8, 6144>::kRowBytes);
+    assert(v42.preferred(0, 64) == V::Generic);
+    assert(v42.preferred(max_rows42 + 1, 64) == V::Generic);
+    for (int cap : {128, 384, 768, 1024, 1536, 2048, 3072, 8192, 10240, 12288, 14336, max_rows42}) {
+        assert(v42.preferred(cap, 64) == V::Standard);
+    }
     assert(v41.supports(V::Overlap, 256, 64));
     assert(!v41.supports(V::Generic, 256, 64));
     constexpr int max_rows = UINT32_MAX / (6 * CombineLayout<CombineType::Int8, 5120>::kRowBytes);
@@ -406,7 +454,14 @@ int main() {
             assert(wfp4a8::descriptor_combine(d) == type);
         }
     }
-    for (const uint32_t extra : {wfp4a8::kCombineMask, 1u << 5, uint32_t{kTraitPackScatter}}) {
+    for (const auto variant : {"matrix", "overlap"}) {
+        for (const auto dtype : {"fp8", "int8"}) {
+            const auto d = parse_kernel_id(prefill + "_cache_" + variant + "_" + dtype);
+            assert(wfp4a8::descriptor_uses_cache(d));
+            specs.push_back(d);
+        }
+    }
+    for (const uint32_t extra : {wfp4a8::kCombineMask, 1u << 8, uint32_t{kTraitPackScatter}}) {
         auto d = parse_kernel_id(prefill + "_matrix_int8");
         d.traits |= extra;
         try {
@@ -415,7 +470,7 @@ int main() {
         } catch (const std::invalid_argument&) {}
     }
     for (const auto* suffix : {"", "_generic_fp8", "_generic_int8", "_m80", "_b512_fp8", "_b4096_fp8",
-                               "_m80_fp8", "_matrix_fp16", "_matrix_fp8_int8", "_overlap_matrix_fp8", "_pf_matrix_fp8"}) {
+                               "_cache_generic_fp8", "_cache_matrix_bf16", "_m80_fp8", "_matrix_fp16", "_matrix_fp8_int8", "_overlap_matrix_fp8", "_pf_matrix_fp8"}) {
         try {
             parse_kernel_id(prefill + suffix);
             assert(false && "Malformed Prefill kernel ID accepted");

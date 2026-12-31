@@ -83,10 +83,10 @@ inline Bm64Plan resolve_prefill_plan(const PrefillModel& model, int tokens, int 
             schedule.pull_ctas};
 }
 
-inline int PrefillOptions::checked_ngroup(int ih, int tokens) const {
+inline int PrefillOptions::checked_ngroup(int ih) const {
     // Each L1 tile produces 256 columns after SwiGLU. A group must contain whole tiles.
     const int tiles = ih / 256;
-    const int group = l1_ngroup(ih, tokens);
+    const int group = ngroup.value_or(1);
     TORCH_CHECK(group >= 1 && group <= 4, "W4A8_L1_NGROUP must be in [1, 4], got ", group);
     TORCH_CHECK(tiles % group == 0, "W4A8_L1_NGROUP=", group,
                 " must divide the number of L1 tiles (", tiles, " for IH=", ih, ")");
@@ -102,8 +102,9 @@ inline int PrefillOptions::checked_grid(int default_grid) const {
 }
 
 // Keep the runtime default and registered descriptors identical.
-constexpr uint64_t default_prefill_hash(PrefillVariant variant, CombineType combine = CombineType::Bf16) {
-    return hash_kernel_descriptor(PrefillTileBase::make_descriptor(variant, combine));
+constexpr uint64_t default_prefill_hash(PrefillVariant variant, CombineType combine = CombineType::Bf16,
+                                        bool cache = false) {
+    return hash_kernel_descriptor(PrefillTileBase::make_descriptor(variant, combine, cache));
 }
 
 enum class PrefillPath { Generic, Specialized };
@@ -133,27 +134,30 @@ inline PrefillConfig select_prefill(PrefillTopology ep, int capacity, int topk, 
     TORCH_CHECK(cus == 64 || cus == 72, "WFP4A8 Prefill requires 64 or 72 CUs, got ", cus);
 
     const auto* model = find_prefill_model(topk, hidden, ih, ep.epr, ep.ranks);
-    const auto variant = model && model->accepts_options(options, ih, capacity)
+    const auto variant = model && model->accepts_options(options)
         ? model->preferred(capacity, cus) : PrefillVariant::Generic;
     // Forward reuses the negotiated path. A change of environment cannot
     // silently turn a specialized buffer into a generic BF16 one.
-    if (specialized) {
+    if (specialized.has_value()) {
         if (!*specialized) return {};
         TORCH_CHECK(variant != PrefillVariant::Generic,
                     "WFP4A8 Prefill settings changed after buffer allocation");
-        return {PrefillPath::Specialized, model};
+    } else {
+        if (variant == PrefillVariant::Generic) return {};
+
+        // BF16 is mandatory for every specialization. Reject wildcard fallback.
+        const auto handle = registry.resolve_by_hash(default_prefill_hash(variant), layout,
+                                                     topk, hidden, ih, ep.epr, ep.ranks);
+        const auto* meta = registry.get_meta(handle);
+        if (!meta || int(meta->nr) != ep.ranks || int(meta->epr) != ep.epr ||
+            !cu_mask_matches(meta->supported_cu_mask, cus))
+            return {};
     }
-    if (variant == PrefillVariant::Generic) return {};
 
-    // BF16 is mandatory for every specialization. Probe it before the caller
-    // chooses a return format, and reject the registry's wildcard fallback.
-    const auto handle = registry.resolve_by_hash(default_prefill_hash(variant), layout,
-                                                 topk, hidden, ih, ep.epr, ep.ranks);
-    const auto* meta = registry.get_meta(handle);
-    if (!meta || int(meta->nr) != ep.ranks || int(meta->epr) != ep.epr ||
-        !cu_mask_matches(meta->supported_cu_mask, cus))
-        return {};
-
+    // Enforce the registered G256 contract at allocation and again on forward.
+    TORCH_CHECK(!options.ngroup || *options.ngroup == PrefillTileBase::kL1NGroup,
+                "WFP4A8 Prefill specialization requires W4A8_L1_NGROUP=1 or unset, got ",
+                options.ngroup.value_or(0));
     return {PrefillPath::Specialized, model};
 }
 

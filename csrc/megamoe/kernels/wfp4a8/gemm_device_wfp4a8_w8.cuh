@@ -16,10 +16,17 @@ constexpr int kM80 = 80;
 // M80 and smaller kernels always read Packed8.
 constexpr int kCacheMinRows = kM80 + 1;
 
-// The folded scheduler needs the nine-group scale table and the wide
-// GEMM implementations. Other shapes keep one BM64 plus a short tail.
+// The scheduler uses whole BM64 blocks and merges only the remaining
+// rows that the GEMM can consume. V4.2 pairs blocks without folding tails.
 template <typename Problem>
-constexpr bool kWideRows = Problem::kHidden == 5120 && Problem::kIH == 2304;
+constexpr int kTileRows = [] {
+    if constexpr (Problem::kHidden == 5120 && Problem::kIH == 2304) return 144;
+    if constexpr (Problem::kHidden == 6144 && Problem::kIH == 2048) return 128;
+    return kM80;
+}();
+
+template <typename Problem>
+constexpr bool kWideRows = kTileRows<Problem> >= 128;
 
 #if defined(__gfx938__)
 constexpr bool kMlsL1 = (DG_W4A8_RUNTIME_OPT & 2) == 0;
@@ -38,7 +45,6 @@ struct GemmBlock {
     static constexpr bool kLoadL2 = M16Tiles >= 8 && kMlsL2;
     static constexpr bool kLoadBoth = kLoadL1 && kLoadL2;
     static constexpr int kBatch = Wide ? (M16Tiles <= 4 ? 2 : 1) : (M16Tiles <= 2 ? 4 : 2);
-    static constexpr int kRatioRows = M16Tiles == 10 ? 160 : Wide ? kMaxM : kM80;
 };
 
 // Materialize the lane index at the point of use so its VGPR need
@@ -83,7 +89,7 @@ __device__ __forceinline__ void wfp4a8_w8_l2_prepare_scales(
                                "+v"(scales[6]), "+v"(scales[7]), "+v"(scales[8]) :: "memory");
             float restore = scales[Groups-1] * kWfp4a8Bf8Restore;
             if constexpr (Tile::kCombineType == CombineType::Fp8) {
-                // Bound the absolute output from all nine G256 contributions.
+                // Bound the absolute output from all G256 contributions.
                 // All N tiles see the same scales. N0 alone publishes the
                 // inverse normalization times the routing weight.
                 const float sum8 = ((scales[0]+scales[1])+(scales[2]+scales[3]))
@@ -4593,7 +4599,7 @@ __device__ __forceinline__ void gemm(
     constexpr int kStageBytes = M16Tiles == 10 ? 10240 : kNinthInLds ? kAStageBytesM144
         : (kBatch == 1 ? kAStageBytes : M16Tiles * 1024);
     static_assert(!Wide || M16Tiles > 4 || kBatch * kStageBytes <= kAStageBytes);
-    constexpr int kRatioRows = Block::kRatioRows;
+    constexpr int kRatioRows = M16Tiles == 10 ? 160 : kTileRows<Problem>;
     static_assert(K % (64 * kBatch) == 0);
     static_assert(Wide || 2 * kBatch * kStageBytes <= 4 * kM80 * 64);
 #if defined(__gfx938__)
@@ -4726,9 +4732,14 @@ __device__ __forceinline__ void gemm(
     // Waves 0..3 use LDS masks for both projections. Waves 4..7
     // use either pre-expanded BF8 weights or the generic M128 path.
     // Both paths must reach the same barrier at every K64 step.
-    if constexpr (kTuneV41 && kMatrix && !Groupwise &&
-                  K == 5120 && FullN == 4608 && Wide) {
-        if (__builtin_amdgcn_readfirstlane(valid_m) >= (kCache ? kCacheMinRows : 113) && wave < 4) {
+    // One K64 step advances B by FullN * 32 packed bytes. The L2
+    // scale stride is the scheduler's row tile (144 or 128), not valid_m.
+    // select_rows only reaches cached M128 for 81..128 rows. Keeping an
+    // extra generic branch here spills the V4.2 accumulators.
+    constexpr bool kM128Asm = kMatrix && (kTuneV41 || kCache);
+    const bool use_asm = kCache || __builtin_amdgcn_readfirstlane(valid_m) >= 113;
+    if constexpr (kM128Asm && !Groupwise) {
+        if (use_asm && wave < 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
             const uint64_t addr = uint64_t(ar[0]) | (uint64_t(ar[1]) << 32);
@@ -4737,9 +4748,9 @@ __device__ __forceinline__ void gemm(
                 "s_mov_b32 m0, %[base]\n\t"
                 "s_mov_b64 s[40:41], %[addr]\n\t"
                 "s_and_b32 s41, s41, 0xffff\n\t"
-                "s_mov_b32 s42, 5120\n\t"
+                "s_mov_b32 s42, %[input_k]\n\t"
                 "s_mov_b32 s43, %[ctrl]\n\t"
-                "s_mov_b32 s44, 80\n\t"
+                "s_mov_b32 s44, %[steps]\n\t"
                 "s_lshl_b32 s45, %[wave], 10\n\t"
                 "s_add_u32 s46, s45, 8192\n\t"
                 "s_mov_b32 s47, 0x8e8e8e8e\n\t"
@@ -4755,18 +4766,18 @@ __device__ __forceinline__ void gemm(
                 "ds_write_b32 v176, v128\n\t"
                 "s_mov_b64 exec, s[48:49]\n\t"
                 "6:\n\t"
-                DG_W8_M128_INIT(147456, 8192)
-                DG_W8_M128_EVEN("", 147456, 8192, DG_W8_INIT128, DG_W8_ROW_FROM)
+                DG_W8_M128_INIT(%[b_step], 8192)
+                DG_W8_M128_EVEN("", %[b_step], 8192, DG_W8_INIT128, DG_W8_ROW_FROM)
                 "s_branch 30f\n\t"
                 "2:\n\t"
-                DG_W8_M128_EVEN("", 147456, 8192, DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
+                DG_W8_M128_EVEN("", %[b_step], 8192, DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
                 "30:\n\t"
                 "s_cmp_eq_u32 s44, 2\n\t"
                 "s_cbranch_scc1 9f\n\t"
                 "s_waitcnt vmcnt(2)\n\t"
                 "s_barrier\n\t"
                 "s_setprio 1\n\t"
-                DG_W8_M128_ODD("", 147456, 8192)
+                DG_W8_M128_ODD("", %[b_step], 8192)
                 "s_sub_u32 s44, s44, 2\n\t"
                 "s_waitcnt vmcnt(2)\n\t"
                 "s_barrier\n\t"
@@ -4783,6 +4794,7 @@ __device__ __forceinline__ void gemm(
                 "s_nop 1\n\t"
                 : DG_W8_PANEL_OUTPUTS_0_7
                 : [addr] "s"(addr), [base] "s"(base), [ctrl] "s"(ar[3]), [wave] "s"(wave),
+                  [input_k] "i"(K), [steps] "i"(K / 64), [b_step] "i"(FullN * 32),
                   [weight_cache] "i"(int(kCache)),
                   [live_rows] "s"(kCache ? __builtin_amdgcn_readfirstlane(valid_m) : wave),
                   [d0] "s"(adst[0]), [d1] "s"(adst[1]), [bres] "s"(p.b_resource)
@@ -4799,9 +4811,8 @@ __device__ __forceinline__ void gemm(
         }
     }
 
-    if constexpr (kTuneV41 && Groupwise && kMatrix &&
-                  K == 2304 && FullN == 5120 && Wide) {
-        if (__builtin_amdgcn_readfirstlane(valid_m) >= (kCache ? kCacheMinRows : 113) && wave < 4) {
+    if constexpr (kM128Asm && Groupwise) {
+        if (use_asm && wave < 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
             const uint64_t addr = uint64_t(ar[0]) | (uint64_t(ar[1]) << 32);
@@ -4810,9 +4821,9 @@ __device__ __forceinline__ void gemm(
                 "s_mov_b32 m0, %[base]\n\t"
                 "s_mov_b64 s[40:41], %[addr]\n\t"
                 "s_and_b32 s41, s41, 0xffff\n\t"
-                "s_mov_b32 s42, 2304\n\t"
+                "s_mov_b32 s42, %[input_k]\n\t"
                 "s_mov_b32 s43, %[ctrl]\n\t"
-                "s_mov_b32 s44, 36\n\t"
+                "s_mov_b32 s44, %[steps]\n\t"
                 "s_lshl_b32 s45, %[wave], 11\n\t"
                 "s_add_u32 s46, s45, 1024\n\t"
                 "s_mov_b32 s47, 0x8e8e8e8e\n\t"
@@ -4833,10 +4844,10 @@ __device__ __forceinline__ void gemm(
                 "v_lshrrev_b32 v178, 4, v178\n\t"
                 "v_lshlrev_b32 v178, 4, v178\n\t"
                 "v_add_u32_e32 v178, %[ra], v178\n\t"
-                DG_W8_M128_INIT(163840, 1024)
+                DG_W8_M128_INIT(%[b_step], 1024)
                 // At the G256 boundary, the next A slots and the retired B144
                 // bank can hold four ratio vectors until the even step starts.
-                DG_W8_M128_EVEN(" lit lts", 163840, 1024, DG_W8_INIT128, DG_W8_ROW_FROM)
+                DG_W8_M128_EVEN(" lit lts", %[b_step], 1024, DG_W8_INIT128, DG_W8_ROW_FROM)
                 "s_branch 30f\n\t"
                 // The odd step sets SCC with s_and. Preserve it across the barrier.
                 // A nonzero remainder skips scaling until the next G256 group.
@@ -4863,18 +4874,18 @@ __device__ __forceinline__ void gemm(
                 "s_waitcnt lgkmcnt(0)\n\t"
                 DG_W8_SCALE(DG_W8_PAIRS7, v[148:149], v[150:151])
                 "6:\n\t"
-                DG_W8_M128_EVEN(" lit lts", 163840, 1024, DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
+                DG_W8_M128_EVEN(" lit lts", %[b_step], 1024, DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
                 "30:\n\t"
                 "s_cmp_eq_u32 s44, 2\n\t"
                 "s_cbranch_scc1 9f\n\t"
                 "s_waitcnt vmcnt(2)\n\t"
                 "s_barrier\n\t"
                 "s_setprio 1\n\t"
-                DG_W8_M128_ODD(" lit lts", 163840, 1024)
+                DG_W8_M128_ODD(" lit lts", %[b_step], 1024)
                 "s_sub_u32 s44, s44, 2\n\t"
                 "s_and_b32 s48, s44, 3\n\t"
                 "s_cbranch_scc1 6f\n\t"
-                "v_add_u32_e32 v178, 576, v178\n\t"
+                "v_add_u32_e32 v178, %[scale_step], v178\n\t"
                 "ds_read_b128 v[160:163], v178 offset:0\n\t"
                 "ds_read_b128 v[164:167], v178 offset:64\n\t"
                 "ds_read_b128 v[144:147], v178 offset:128\n\t"
@@ -4894,8 +4905,10 @@ __device__ __forceinline__ void gemm(
                 "s_waitcnt vmcnt(0) lgkmcnt(0)\n\t"
                 "s_nop 1\n\t"
                 : DG_W8_PANEL_OUTPUTS_0_7
-                : [ra] "s"(__builtin_amdgcn_readfirstlane(uint32_t(reinterpret_cast<uintptr_t>(ratios)))),
+                : [scale_step] "i"(kTileRows<Problem> * sizeof(float)),
+                  [ra] "s"(__builtin_amdgcn_readfirstlane(uint32_t(reinterpret_cast<uintptr_t>(ratios)))),
                   [addr] "s"(addr), [base] "s"(base), [ctrl] "s"(ar[3]), [wave] "s"(wave),
+                  [input_k] "i"(K), [steps] "i"(K / 64), [b_step] "i"(FullN * 32),
                   [weight_cache] "i"(int(kCache)),
                   [live_rows] "s"(kCache ? __builtin_amdgcn_readfirstlane(valid_m) : wave),
                   [d0] "s"(adst[0]), [d1] "s"(adst[1]), [bres] "s"(p.b_resource)
@@ -4912,9 +4925,8 @@ __device__ __forceinline__ void gemm(
         }
     }
 
-    if constexpr (kCache && kTuneV41 && kMatrix && !Groupwise &&
-                  K == 5120 && FullN == 4608 && Wide) {
-        if (__builtin_amdgcn_readfirstlane(valid_m) >= kCacheMinRows && wave >= 4) {
+    if constexpr (kCache && kM128Asm && !Groupwise) {
+        if (use_asm && wave >= 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
             const uint64_t addr = uint64_t(ar[0]) | (uint64_t(ar[1]) << 32);
@@ -4923,22 +4935,22 @@ __device__ __forceinline__ void gemm(
                 "s_mov_b32 m0, %[base]\n\t"
                 "s_mov_b64 s[40:41], %[addr]\n\t"
                 "s_and_b32 s41, s41, 0xffff\n\t"
-                "s_mov_b32 s42, 5120\n\t"
+                "s_mov_b32 s42, %[input_k]\n\t"
                 "s_mov_b32 s43, %[ctrl]\n\t"
-                "s_mov_b32 s44, 80\n\t"
+                "s_mov_b32 s44, %[steps]\n\t"
                 "s_lshl_b32 s45, %[wave], 12\n\t"
                 DG_W8_M128_CACHE_INIT
                 DG_W8_CACHE_SYNC
-                DG_W8_M128_CACHE_EVEN("", 147456, DG_W8_INIT128, DG_W8_ROW_FROM)
+                DG_W8_M128_CACHE_EVEN("", %[b_step], DG_W8_INIT128, DG_W8_ROW_FROM)
                 DG_W8_CACHE_SYNC
                 "s_branch 30f\n\t"
                 "2:\n\t"
-                DG_W8_M128_CACHE_EVEN("", 147456, DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
+                DG_W8_M128_CACHE_EVEN("", %[b_step], DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
                 DG_W8_CACHE_SYNC
                 "30:\n\t"
                 "s_cmp_eq_u32 s44, 2\n\t"
                 "s_cbranch_scc1 9f\n\t"
-                DG_W8_M128_CACHE_ODD("", 147456)
+                DG_W8_M128_CACHE_ODD("", %[b_step])
                 DG_W8_CACHE_SYNC
                 "s_sub_u32 s44, s44, 2\n\t"
                 "s_branch 2b\n\t"
@@ -4950,6 +4962,7 @@ __device__ __forceinline__ void gemm(
                 "s_nop 1\n\t"
                 : DG_W8_PANEL_OUTPUTS_0_7
                 : [addr] "s"(addr), [base] "s"(base), [ctrl] "s"(ar[3]), [wave] "s"(wave),
+                  [input_k] "i"(K), [steps] "i"(K / 64), [b_step] "i"(FullN * 32),
                   [weight_cache] "i"(int(kCache)),
                   [live_rows] "s"(kCache ? __builtin_amdgcn_readfirstlane(valid_m) : wave),
                   [d0] "s"(adst[0]), [d1] "s"(adst[1]), [bres] "s"(p.b_resource)
@@ -4966,9 +4979,8 @@ __device__ __forceinline__ void gemm(
         }
     }
 
-    if constexpr (kCache && kTuneV41 && Groupwise && kMatrix &&
-                  K == 2304 && FullN == 5120 && Wide) {
-        if (__builtin_amdgcn_readfirstlane(valid_m) >= kCacheMinRows && wave >= 4) {
+    if constexpr (kCache && kM128Asm && Groupwise) {
+        if (use_asm && wave >= 4) {
             M16Panel panel0, panel1, panel2, panel3, panel4, panel5, panel6, panel7;
             const uint32_t base = __builtin_amdgcn_readfirstlane(lds_base) | 0x80000000u;
             const uint64_t addr = uint64_t(ar[0]) | (uint64_t(ar[1]) << 32);
@@ -4977,9 +4989,9 @@ __device__ __forceinline__ void gemm(
                 "s_mov_b32 m0, %[base]\n\t"
                 "s_mov_b64 s[40:41], %[addr]\n\t"
                 "s_and_b32 s41, s41, 0xffff\n\t"
-                "s_mov_b32 s42, 2304\n\t"
+                "s_mov_b32 s42, %[input_k]\n\t"
                 "s_mov_b32 s43, %[ctrl]\n\t"
-                "s_mov_b32 s44, 36\n\t"
+                "s_mov_b32 s44, %[steps]\n\t"
                 "s_lshl_b32 s45, %[wave], 12\n\t"
                 "v_mbcnt_lo_u32_b32 v178, -1, 0\n\t"
                 "v_mbcnt_hi_u32_b32 v178, -1, v178\n\t"
@@ -4988,13 +5000,13 @@ __device__ __forceinline__ void gemm(
                 "v_add_u32_e32 v178, %[ra], v178\n\t"
                 DG_W8_M128_CACHE_INIT
                 DG_W8_CACHE_SYNC
-                DG_W8_M128_CACHE_EVEN(" lit lts", 163840, DG_W8_INIT128, DG_W8_ROW_FROM)
+                DG_W8_M128_CACHE_EVEN(" lit lts", %[b_step], DG_W8_INIT128, DG_W8_ROW_FROM)
                 DG_W8_CACHE_SYNC
                 "s_branch 30f\n\t"
                 "2:\n\t"
                 "s_and_b32 s48, s44, 3\n\t"
                 "s_cbranch_scc1 6f\n\t"
-                "v_add_u32_e32 v178, 576, v178\n\t"
+                "v_add_u32_e32 v178, %[scale_step], v178\n\t"
                 "ds_read_b128 v[160:163], v178 offset:0\n\t"
                 "ds_read_b128 v[164:167], v178 offset:64\n\t"
                 "ds_read_b128 v[144:147], v178 offset:128\n\t"
@@ -5020,12 +5032,12 @@ __device__ __forceinline__ void gemm(
                 "s_waitcnt lgkmcnt(0)\n\t"
                 DG_W8_SCALE(DG_W8_PAIRS7, v[148:149], v[150:151])
                 "6:\n\t"
-                DG_W8_M128_CACHE_EVEN(" lit lts", 163840, DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
+                DG_W8_M128_CACHE_EVEN(" lit lts", %[b_step], DG_W8_ACC, DG_W8_M128_ACTIVE_PANEL)
                 DG_W8_CACHE_SYNC
                 "30:\n\t"
                 "s_cmp_eq_u32 s44, 2\n\t"
                 "s_cbranch_scc1 9f\n\t"
-                DG_W8_M128_CACHE_ODD(" lit lts", 163840)
+                DG_W8_M128_CACHE_ODD(" lit lts", %[b_step])
                 DG_W8_CACHE_SYNC
                 "s_sub_u32 s44, s44, 2\n\t"
                 "s_branch 2b\n\t"
@@ -5036,8 +5048,10 @@ __device__ __forceinline__ void gemm(
                 "s_waitcnt vmcnt(0) lgkmcnt(0)\n\t"
                 "s_nop 1\n\t"
                 : DG_W8_PANEL_OUTPUTS_0_7
-                : [ra] "s"(__builtin_amdgcn_readfirstlane(uint32_t(reinterpret_cast<uintptr_t>(ratios)))),
+                : [scale_step] "i"(kTileRows<Problem> * sizeof(float)),
+                  [ra] "s"(__builtin_amdgcn_readfirstlane(uint32_t(reinterpret_cast<uintptr_t>(ratios)))),
                   [addr] "s"(addr), [base] "s"(base), [ctrl] "s"(ar[3]), [wave] "s"(wave),
+                  [input_k] "i"(K), [steps] "i"(K / 64), [b_step] "i"(FullN * 32),
                   [weight_cache] "i"(int(kCache)),
                   [live_rows] "s"(kCache ? __builtin_amdgcn_readfirstlane(valid_m) : wave),
                   [d0] "s"(adst[0]), [d1] "s"(adst[1]), [bres] "s"(p.b_resource)
@@ -5462,20 +5476,21 @@ __device__ __forceinline__ void gemm(
         }
     };
     if constexpr (Groupwise && kAutoLane) {
-        static_assert(K == 2304 && kBatch == 1);
-        // Specialize the K64 steps on each side of the eight G256
-        // transitions. The final K35 has no successor to rescale.
+        static_assert(K % 256 == 0 && kBatch == 1);
+        // Cross each G256 boundary exactly once. The final group needs
+        // three more K64 steps and no further rescaling.
+        constexpr int last_group = K / 64 - 4;
         step.template operator()<0>(0);
         #pragma unroll 1
-        for (int k = 0; k < 32; k += 4) {
+        for (int k = 0; k < last_group; k += 4) {
             step.template operator()<1>(k+1);
             step.template operator()<0>(k+2);
             step.template operator()<1>(k+3);
             step.template operator()<0, true>(k+4);
         }
-        step.template operator()<1>(33);
-        step.template operator()<0>(34);
-        step.template operator()<1>(35);
+        step.template operator()<1>(last_group + 1);
+        step.template operator()<0>(last_group + 2);
+        step.template operator()<1>(last_group + 3);
     } else if constexpr (!Groupwise && kAutoLane && K == 5120) {
         step.template operator()<0>(0);
         #pragma unroll 1
@@ -6059,16 +6074,20 @@ namespace w8 {
 
 // Scheduler owns the row range. Both GEMMs select an inlined implementation
 // for that same range. Never round an unsupported large tile down to M80.
-template <bool Wide, bool FastM144, typename Run>
+template <int TileRows, bool FastM144, typename Run>
 __device__ __forceinline__ void select_rows(int valid_m, Run run) {
+    static_assert(TileRows == 80 || TileRows == 128 || TileRows == 144);
     if (valid_m <= 16) return run.template operator()<1>();
     if (valid_m <= 32) return run.template operator()<2>();
-    if constexpr (!Wide) {
+    if constexpr (TileRows == 80) {
         if (valid_m <= 48) return run.template operator()<3>();
     }
     if (valid_m <= 64) return run.template operator()<4>();
-    if constexpr (!Wide) {
+    if constexpr (TileRows == 80) {
         run.template operator()<5>();
+    } else if constexpr (TileRows == 128) {
+        if (valid_m <= 80) return run.template operator()<5>();
+        run.template operator()<8>();
     } else {
         if (valid_m <= 80) return run.template operator()<5>();
         if (valid_m <= 128) return run.template operator()<8>();
@@ -6111,7 +6130,7 @@ __device__ __forceinline__ void l1(
         l1_quantize<M16Tiles, FastActivation, Wide, IH, kTuneV41>(input_scale, weight_scale, valid_m,
             output + group * kHalfN, output_scale, group, lds, activation_clamp, fast_math, c);
     };
-    select_rows<Wide, kTuneV41>(valid_m, run);
+    select_rows<kTileRows<Problem>, kTuneV41>(valid_m, run);
 }
 
 #if defined(__gfx938__)
@@ -6469,12 +6488,12 @@ __device__ __forceinline__ void l2(
     weight = w4a8_uniform_ptr(weight);
     input_scale = w4a8_uniform_ptr(input_scale);
     weight_scale = w4a8_uniform_ptr(weight_scale);
-    constexpr int kRatioRows = Wide ? kMaxM : kM80;
+    constexpr int kRatioRows = kTileRows<Problem>;
     auto prepare = [&]<int Rows>() {
         wfp4a8_w8_l2_prepare_scales<Rows, Problem, Tile, kTuneV41>(
             input_scale, ratios, valid_m, peak, panel == 0 ? combine_rows : nullptr, route);
     };
-    if constexpr (!kTuneV41 && Wide && kMlsL1 && kMlsL2) {
+    if constexpr (!kTuneV41 && kRatioRows == 144 && kMlsL1 && kMlsL2) {
         if (valid_m > 144) prepare.template operator()<160>();
         else prepare.template operator()<kRatioRows>();
     } else {
@@ -6500,7 +6519,7 @@ __device__ __forceinline__ void l2(
 #endif
             wfp4a8_w8_l2_epilogue<M16Tiles, Wide>(weight_scale, ratios, combine_rows, valid_m, c);
     };
-    select_rows<Wide, kTuneV41>(valid_m, run);
+    select_rows<kTileRows<Problem>, kTuneV41>(valid_m, run);
 }
 
 } // namespace w8

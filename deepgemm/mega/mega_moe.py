@@ -1379,6 +1379,9 @@ def transform_weights_for_mega_moe(
     dimension of size two. Plane 0 remains the original Packed8 tensor for
     Decode and regular Prefill. Plane 1 contains the expanded BF8 fragments
     read by compatible Prefill kernels. The default keeps only Packed8.
+    Opt in once at weight conversion, before Graph capture. The extra plane
+    doubles packed weight storage. Prefill AutoTune may select either reader
+    on two-plane weights and only the original reader on single-plane weights.
 
     Returns:
       ``((l1_w, l1_sf), (l2_w, l2_sf))`` for tuple inputs, or
@@ -2156,7 +2159,10 @@ def _wfp4a8_mega_moe(
     elif tactic is not None and not isinstance(tactic, MoeTactic):
         raise TypeError(f"Unsupported tactic type: {type(tactic).__name__}")
     elif tactic is None and dispatcher is not None and use_dispatcher:
-        tactic = dispatcher.select(int(y.size(0)), int(tokens_all_ranks))
+        if is_decode:
+            tactic = dispatcher.select(int(y.size(0)), int(tokens_all_ranks))
+        else:
+            tactic = dispatcher.select(int(y.size(0)), int(tokens_all_ranks), prefill_cache=l1_weights.dim() == 6)
 
     kernel_handle = -1 if tactic is None else tactic.kernel_handle
     launch_config = _DEFAULT_LAUNCH_CONFIG if _DEFAULT_LAUNCH_CONFIG is not None else _C.MegaMoeLaunchConfig()

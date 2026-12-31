@@ -230,7 +230,7 @@ def run_case(rank_idx, args, t_local):
     ih = args.intermediate_hidden
     topk = args.topk
     mode = "wfp4a8"
-    l1_ngroup = args.ngroup if args.ngroup > 0 else (4 if (2 * ih // 512) % 4 == 0 and t_local >= 2048 else 1)
+    l1_ngroup = int(os.environ.get("W4A8_L1_NGROUP") or 1)
 
     torch.manual_seed(1000 + rank_idx)
     torch.cuda.manual_seed(1000 + rank_idx)
