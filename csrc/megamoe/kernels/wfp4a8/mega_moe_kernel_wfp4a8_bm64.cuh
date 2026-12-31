@@ -33,15 +33,6 @@ __device__ __forceinline__ void prof_snop_run() {
     }
 }
 
-// Write one clock64 stamp immediately. Keeping t_enter / t_pull_go /
-// t_l1_enter in locals lets them cross both GEMMs and spill.
-__device__ __forceinline__ void w4a8_stamp_span(
-    W4A8BlockSpan* block_span, uint32_t thread_idx, uint32_t block_id,
-    uint64_t W4A8BlockSpan::*field) {
-    if (!block_span || thread_idx != 0) return;
-    block_span[block_id].*field = clock64();
-}
-
 // The generic fallback may receive K8 input when fast math is disabled
 // after preprocessing. Fixed tiles already know their dimensions.
 struct GenericPrefillInput {
@@ -72,7 +63,6 @@ void mega_moe_wfp4a8_kernel_bm64(
     int num_max_tokens_per_rank,
     float activation_clamp,
     bool fast_math,
-    W4A8BlockSpan* block_span,
     int prepull_experts,   // E: experts pulled by all CTAs before the split
     int pull_ctas,        // P: CTAs that keep pulling after the split
     uint32_t num_dispatch_ctas,
@@ -114,7 +104,6 @@ void mega_moe_wfp4a8_kernel_bm64(
     const uint32_t num_ctas   = gridDim.x;
     const uint32_t block_id   = blockIdx.x;  // Physical grid index, independent of CTA admission order.
     const uint32_t thread_idx = threadIdx.x;
-    w4a8_stamp_span(block_span, thread_idx, block_id, &W4A8BlockSpan::t_enter);
     const uint32_t warp_idx   = thread_idx / kWarpSize;
     const uint32_t lane       = thread_idx % kWarpSize;
 
@@ -246,8 +235,6 @@ void mega_moe_wfp4a8_kernel_bm64(
         control.progress = cached.progress();
         smem_uniform.logical_id = __hip_atomic_fetch_add(
             &control.progress->entry_id, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        if (block_span)
-            block_span[block_id].logical_id = smem_uniform.logical_id;
     }
     __syncthreads();
     const uint32_t logical_id = __builtin_amdgcn_readfirstlane(smem_uniform.logical_id);
@@ -407,7 +394,6 @@ void mega_moe_wfp4a8_kernel_bm64(
                                __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
     }
     wait_for_work(&control.progress->pull_ready, 1);
-    w4a8_stamp_span(block_span, thread_idx, block_id, &W4A8BlockSpan::t_pull_go);
     watchdog_mark<kWatchdog>(watchdog, 10);
 
     // Each wave claims chunks of real rows, excluding physical M64 padding.
@@ -929,7 +915,6 @@ void mega_moe_wfp4a8_kernel_bm64(
     // L1 waits for its own input rows via l1_arrival_count.
     __syncthreads();
 
-    w4a8_stamp_span(block_span, thread_idx, block_id, &W4A8BlockSpan::t_l1_enter);
     // L1 tickets describe one expert, M block and group of N panels.
     auto run_l1_tile = [&](uint32_t expert_idx, uint32_t m_blk, uint32_t n_grp) {
         const uint32_t n_blk = n_grp * kL1NGroup;
@@ -1154,7 +1139,6 @@ void mega_moe_wfp4a8_kernel_bm64(
         }
     }
     __syncthreads();
-    w4a8_stamp_span(block_span, thread_idx, block_id, &W4A8BlockSpan::t_l1_exit);
 
     // Each L2 tile waits for its own L1 completion masks.
     // =====================================================================
@@ -1642,7 +1626,6 @@ void mega_moe_wfp4a8_kernel_bm64(
                 __hip_atomic_fetch_add(&control.progress->l2_done, completed,
                                        __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         }
-        w4a8_stamp_span(block_span, thread_idx, block_id, &W4A8BlockSpan::t_l2_exit);
         if (logical_id == 0) {
             wait_for_work(&control.progress->l2_done, l2_total);
             rank_barrier</*SpinTrap=*/0, kWatchdog>(signal_buffers, rank_idx, num_ranks,

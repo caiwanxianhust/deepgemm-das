@@ -1371,7 +1371,9 @@ def transform_weights_for_mega_moe(
     with mode="wfp4a8", tile256=True. HIPC N32 sets the tile order. Packed8
     additionally rearranges the two FP4 codes per byte for the mask and
     bit-reverse instructions. Pass the returned weights and scales together.
-    Prefill requires this format and rejects plain HIPC N32.
+    Prefill requires this format and rejects plain HIPC N32. Supply FP32
+    scales shaped [local_experts, 2*ih] for L1 and [local_experts, hidden]
+    for L2. Packed8 makes the scales contiguous once during packing.
 
     wfp4a8_prefill_cache=True stores both Packed8 tensors with a leading
     dimension of size two. Plane 0 remains the original Packed8 tensor for
@@ -1494,7 +1496,10 @@ def transform_weights_for_mega_moe(
             if wfp4a8_prefill_cache:
                 weight = prefill.cache_weight(weight, gate_up=gate_up)
             stamp_weight_layout(weight, WFP4A8_DECODE_WEIGHT_LAYOUT)
-            return (weight, entry[1]) if isinstance(entry, tuple) else weight
+            if not isinstance(entry, tuple):
+                return weight
+            scale = entry[1]
+            return weight, scale.contiguous() if scale is not None else None
 
         return pack8(packed[0], gate_up=True), pack8(packed[1], gate_up=False)
     if mode != "w8a8":
@@ -2190,7 +2195,11 @@ def wfp4a8_mega_moe(
     tokens_all_ranks: int = -1,
     tactic: Optional[Any] = None,
 ):
-    """Launch WFP4A8 MegaMoE with an optional tactic for the selected phase."""
+    """Launch WFP4A8 MegaMoE with an optional tactic for the selected phase.
+
+    Both phases require contiguous FP32 scales of shape [local_experts, 2*ih]
+    and [local_experts, hidden]. Use the L1 scale order returned by Packed8.
+    """
     _wfp4a8_mega_moe(
         y, l1_weights, l2_weights, sym_buffer,
         activation_clamp, fast_math, False,

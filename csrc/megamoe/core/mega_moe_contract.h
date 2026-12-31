@@ -517,6 +517,23 @@ struct PrefillTileBase : BaseGemmTileSpec<64, 64, 512, 512, 8, 2, 2> {
         };
     }
 };
+
+// Generic registration and runtime lookup share the same descriptor.
+struct PrefillW4TileBase : BaseGemmTileSpec<64, 64, 512, 512, 4, 2, 3> {
+    static constexpr auto kVariant = PrefillVariant::Generic;
+    static constexpr bool kFastFp4Activation = false;
+
+    static constexpr KernelDescriptor make_descriptor(uint32_t ngroup, CombineType combine) {
+        return {
+            ExecSchedule::WFP4A8_PREFILL,
+            kBM, kBK, kL1BN, kL2BN,
+            kTotalWarps, kTotalWarps, kTotalWarps,
+            kPipeStage, kPipeStage, kCTAsPerCU, 0,
+            static_cast<uint16_t>(256 * ngroup), L1TailMode::STANDARD,
+            prefill_traits(kVariant, combine),
+        };
+    }
+};
 }  // namespace wfp4a8
 
 template <wfp4a8::PrefillVariant Variant, wfp4a8::CombineType C = wfp4a8::CombineType::Fp8>
@@ -530,19 +547,10 @@ struct Wfp4a8PrefillTileSpec : wfp4a8::PrefillTileBase {
 // The four-wave kernel reads either linear or preprocessed input. Unlike
 // the specialized eight-wave tiles it honors fast_math at runtime.
 template <uint32_t NGroup, wfp4a8::CombineType C = wfp4a8::CombineType::Bf16>
-struct Wfp4a8PrefillW4TileSpec : BaseGemmTileSpec<64, 64, 512, 512, 4, 2, 3> {
-    static constexpr auto kVariant = wfp4a8::PrefillVariant::Generic;
+struct Wfp4a8PrefillW4TileSpec : wfp4a8::PrefillW4TileBase {
     static constexpr uint32_t kL1NGroup = NGroup;
-    static constexpr bool kFastFp4Activation = false;
     static constexpr auto kCombineType = C;
-    static constexpr KernelDescriptor kDesc{
-        ExecSchedule::WFP4A8_PREFILL,
-        kBM, kBK, kL1BN, kL2BN,
-        kTotalWarps, kTotalWarps, kTotalWarps,
-        kPipeStage, kPipeStage, kCTAsPerCU, 0,
-        256 * kL1NGroup, L1TailMode::STANDARD,
-        wfp4a8::prefill_traits(kVariant, kCombineType),
-    };
+    static constexpr KernelDescriptor kDesc = make_descriptor(NGroup, C);
     static constexpr uint64_t kSpecHash = hash_kernel_descriptor(kDesc);
 };
 

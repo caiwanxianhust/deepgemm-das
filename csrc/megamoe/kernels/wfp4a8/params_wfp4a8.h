@@ -65,17 +65,6 @@ __device__ __forceinline__ int matrix_column(int column) {
 }
 }  // namespace w8
 
-// Absolute clock64 stamps taken on thread 0 of each block. Subtract on the
-// host. Do not compare the raw stamps across blocks.
-struct W4A8BlockSpan {
-    uint64_t t_enter;
-    uint64_t t_pull_go;
-    uint64_t t_l1_enter;
-    uint64_t t_l1_exit;
-    uint64_t t_l2_exit;
-    uint32_t logical_id;
-};
-
 // Per-token source metadata for combine write-back (matches SM90 layout)
 struct TokenSrcMetadata {
     uint32_t rank_idx;

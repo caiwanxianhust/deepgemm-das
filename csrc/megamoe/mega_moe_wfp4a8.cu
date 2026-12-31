@@ -10,15 +10,12 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <utility>
 #include <vector>
 
 #include <torch/python.h>
@@ -148,28 +145,36 @@ static int check_prefill_weights(const torch::Tensor& l1, const torch::Tensor& l
                 "WFP4A8 Packed8 weight dimensions do not match this problem");
     const int ih = static_cast<int>(w2.k);
 
-    TORCH_CHECK(l1_sf.scalar_type() == torch::kFloat32 && l2_sf.scalar_type() == torch::kFloat32 &&
-                l1_sf.numel() == int64_t(epr) * 2 * ih && l2_sf.numel() == int64_t(epr) * hidden,
-                "WFP4A8 requires one FP32 scale per expert and output channel");
+    // Packed8 scales follow the same per-channel layout as Decode.
+    TORCH_CHECK(l1_sf.scalar_type() == torch::kFloat32 && l2_sf.scalar_type() == torch::kFloat32,
+                "WFP4A8 Prefill weight scales must be FP32");
+    TORCH_CHECK(l1_sf.dim() == 2 && l1_sf.size(0) == epr && l1_sf.size(1) == w1.n,
+                "WFP4A8 Prefill L1 requires one FP32 scale per channel, shape [", epr, ", ", w1.n, "]");
+    TORCH_CHECK(l2_sf.dim() == 2 && l2_sf.size(0) == epr && l2_sf.size(1) == hidden,
+                "WFP4A8 Prefill L2 requires one FP32 scale per channel, shape [", epr, ", ", hidden, "]");
+    TORCH_CHECK(l1_sf.is_contiguous() && l2_sf.is_contiguous(),
+                "WFP4A8 Prefill weight scales must be contiguous");
     return ih;
 }
 
-// Generic kernels receive TopK, H and IH at launch.
+// Generic instances use the all-zero problem key and read the shape at launch.
 static KernelHandle resolve_generic_handle(int ngroup, CombineType combine) {
-    auto desc = Wfp4a8PrefillW4TileSpec<1>::kDesc;
-    desc.quant_group = 256 * ngroup;
-    desc.traits = prefill_traits(PrefillVariant::Generic, combine);
-    return KernelRegistry::instance().resolve_by_hash(
+    const auto desc = PrefillW4TileBase::make_descriptor(ngroup, combine);
+    const auto handle = KernelRegistry::instance().resolve_by_hash(
         hash_kernel_descriptor(desc), Wfp4a8PrefillContract::kBLayout, 0, 0, 0, 0, 0);
+    TORCH_CHECK(handle != kInvalidKernelHandle, "Missing WFP4A8 Prefill generic instance: ngroup=",
+                ngroup, ", combine=", combine_name(combine));
+    return handle;
 }
 
 // Only native fallback chooses a tile. A Tune handle always keeps its identity.
-static KernelHandle default_prefill_handle(const PrefillModel& model, const PrefillLoad& load) {
+static KernelHandle resolve_specialized_handle(const PrefillModel& model, const PrefillLoad& load) {
     const auto variant = model.default_variant(load);
     const auto handle = KernelRegistry::instance().resolve_by_hash(
         default_prefill_hash(variant, load.combine), Wfp4a8PrefillContract::kBLayout,
         model.topk, model.hidden, model.ih, model.epr, model.ranks);
-    TORCH_CHECK(handle != kInvalidKernelHandle, "Missing WFP4A8 Prefill default instance");
+    TORCH_CHECK(handle != kInvalidKernelHandle, "Missing WFP4A8 Prefill specialized instance: variant=",
+                variant_name(variant), ", combine=", combine_name(load.combine));
     return handle;
 }
 
@@ -183,89 +188,6 @@ static void check_tactic(KernelHandle handle, const PrefillOptions& options, Com
                 descriptor_combine(meta->desc) == combine,
                 "Invalid WFP4A8 Prefill kernel handle or return format");
     // The selected wrapper checks the full problem and the input order.
-}
-
-// W4A8_HOST_LOG=1 logs every launch, 2 logs the first valid launch per process.
-// The binding releases the GIL, so two threads can race to claim that first log.
-static bool log_prefill_launch(const MegaMoeTensorArgs& args, const Bm64Plan& plan,
-                               int num_cus, int topk, int ngroup, KernelHandle handle,
-                               CombineType combine) {
-    const char* env = std::getenv("W4A8_HOST_LOG");
-    const int mode = env ? std::atoi(env) : 2;
-    static std::atomic<bool> logged{false};
-    if (mode != 1) {
-        if (mode != 2 || logged.load(std::memory_order_relaxed)) return false;
-        if (logged.exchange(true, std::memory_order_relaxed)) return false;
-    }
-
-    const int experts = args.num_experts_per_rank * args.num_ranks;
-    const float expected = static_cast<float>(args.num_tokens) * args.num_ranks * topk / experts;
-    printf("[HOST] WFP4A8 launch BM=64 BN=512 grid=%d cus=%d ctas/cu=%d ndisp=%d "
-           "epi=%d warps=%d/%d pin=%d pipe=2/2 smem=%zu rank=%d tokens=%d "
-           "expected_tok/e=%.2f l2_tail=48 spin_trap=0 l1_ngroup=%d prepull=%d/%d "
-           "weight_layout=bf8 return_format=%s capacity=%d matrix_input=%d variant=%s kernel_handle=%d prefill_cache=%d\n",
-           plan.grid, num_cus, (plan.grid + num_cus - 1) / num_cus, plan.dispatch_shards,
-           std::max(0, plan.grid - plan.dispatch_shards), plan.waves, plan.waves, plan.waves,
-           prefill_smem_bytes(experts), args.rank_idx, args.num_tokens, expected, ngroup,
-           plan.prepull_experts, plan.pull_ctas,
-           combine_name(combine),
-           args.num_max_tokens_per_rank, int(args.prefill_input == PrefillInputKind::K8), variant_name(plan.variant),
-           handle, int(args.prefill->using_cache));
-    fflush(stdout);
-    return true;
-}
-
-static void log_block_timer(const torch::Tensor& span_buf, const Bm64Plan& plan,
-                            int rank_idx, int ngroup) {
-    const auto spans_cpu = span_buf.cpu();
-    const auto* spans = static_cast<const W4A8BlockSpan*>(spans_cpu.data_ptr());
-    const auto summarize = [&](bool pull_group, const char* tag) {
-        std::vector<uint64_t> pull, l1, l2, total;
-        for (int i = 0; i < plan.grid; ++i) {
-            const auto& span = spans[i];
-            if (span.t_enter == 0 || span.t_l2_exit == 0) continue;
-            if ((span.logical_id < static_cast<uint32_t>(plan.pull_ctas)) != pull_group) continue;
-            pull.push_back(span.t_l1_enter - span.t_pull_go);
-            l1.push_back(span.t_l1_exit - span.t_l1_enter);
-            l2.push_back(span.t_l2_exit - span.t_l1_exit);
-            total.push_back(span.t_l2_exit - span.t_enter);
-        }
-
-        const auto stats = [](std::vector<uint64_t>& cycles) -> std::pair<double, double> {
-            if (cycles.empty()) return {0, 0};
-            std::sort(cycles.begin(), cycles.end());
-            return {cycles[cycles.size() / 2] / 1e3, cycles.back() / 1e3};
-        };
-        const auto [pull_med, pull_max] = stats(pull);
-        const auto [l1_med, l1_max] = stats(l1);
-        const auto [l2_med, l2_max] = stats(l2);
-        const auto [total_med, total_max] = stats(total);
-        printf("[TIMER-WFP4A8] rank=%d ndisp=%d ng=%d E=%d P=%d | %s n=%zu | "
-               "pull %.0f/%.0f | L1 %.0f/%.0f | L2 %.0f/%.0f | "
-               "total %.0f/%.0f (kcyc med/max)\n",
-               rank_idx, plan.dispatch_shards, ngroup, plan.prepull_experts, plan.pull_ctas,
-               tag, total.size(), pull_med, pull_max, l1_med, l1_max, l2_med, l2_max, total_med, total_max);
-        fflush(stdout);
-    };
-    if (plan.pull_ctas > 0) {
-        summarize(true, "pullgrp");
-        summarize(false, "L1grp");
-    } else {
-        summarize(false, "all");
-    }
-}
-
-// Graph capture records both the scale copies and the kernels. Never
-// synchronize the stream or read device timers while capture is active.
-static bool sync_prefill_if_requested(hipStream_t stream, bool copied_scales) {
-    if (!copied_scales && env_int("W4A8_HOST_SYNC").value_or(0) == 0) return false;
-    hipStreamCaptureStatus status;
-    const hipError_t err = hipStreamIsCapturing(stream, &status);
-    TORCH_CHECK(err == hipSuccess, "WFP4A8 capture query failed: ", hipGetErrorString(err));
-    if (status != hipStreamCaptureStatusNone) return false;
-    const hipError_t sync_error = hipStreamSynchronize(stream);
-    TORCH_CHECK(sync_error == hipSuccess, "WFP4A8 stream sync failed: ", hipGetErrorString(sync_error));
-    return true;
 }
 
 static void wfp4a8_mega_moe_launch(
@@ -330,17 +252,12 @@ static void wfp4a8_mega_moe_launch(
     TORCH_CHECK(layout.empty() || layout == layout_name(config.layout),
                 "WFP4A8 launch configuration changed after buffer allocation");
 
-    // Raw per-channel FP32 scales. Keep any contiguous copies alive through launch.
-    const bool copied_scales = !l1_weights_sf.is_contiguous() || !l2_weights_sf.is_contiguous();
-    const auto l1_sf = l1_weights_sf.contiguous();
-    const auto l2_sf = l2_weights_sf.contiguous();
-
     MegaMoeTensorArgs args{};
     args.y                       = reinterpret_cast<hip_bfloat16*>(y.data_ptr());
     args.l1_weights              = l1_weights.data_ptr();
     args.l2_weights              = l2_weights.data_ptr();
-    args.l1_weights_scale        = l1_sf.data_ptr<float>();
-    args.l2_weights_scale        = l2_sf.data_ptr<float>();
+    args.l1_weights_scale        = l1_weights_sf.data_ptr<float>();
+    args.l2_weights_scale        = l2_weights_sf.data_ptr<float>();
     args.sym_buffer              = static_cast<uint8_t*>(sym_buffer.data_ptr());
     args.local_buffer            = static_cast<uint8_t*>(local_buffer.data_ptr());
     args.signal_buffers          = reinterpret_cast<int**>(get_peer_signal_ptrs(args.sym_buffer, num_ranks));
@@ -371,8 +288,9 @@ static void wfp4a8_mega_moe_launch(
     if (kernel_handle == kInvalidKernelHandle) {
         TORCH_CHECK(empty_prefill_launch(launch_config),
                     "WFP4A8 Prefill launch overrides require an explicit kernel");
+        const PrefillLoad load{num_tokens, num_max_tokens_per_rank, num_cus, combine};
         kernel_handle = path == PrefillPath::Specialized
-            ? default_prefill_handle(*config.model, {num_tokens, num_max_tokens_per_rank, num_cus, combine})
+            ? resolve_specialized_handle(*config.model, load)
             : resolve_generic_handle(ngroup, combine);
     } else {
         TORCH_CHECK(path == PrefillPath::Specialized,
@@ -382,29 +300,10 @@ static void wfp4a8_mega_moe_launch(
 
     PrefillLaunch call{options, two_planes};
     args.prefill = &call;
-    torch::Tensor span_buf;
-    if (env_int("W4A8_BLOCK_TIMER").value_or(0) == 1) {
-        const int grid = options.checked_grid(num_cus * (path == PrefillPath::Specialized
-            ? kPrefillCtasPerCu : Wfp4a8PrefillW4TileSpec<1>::kCTAsPerCU));
-        const auto bytes = static_cast<int64_t>(grid * sizeof(W4A8BlockSpan));
-        span_buf = torch::empty({bytes}, torch::TensorOptions().dtype(torch::kUInt8).device(device));
-        args.aux_diag_ptr = span_buf.data_ptr();
-    }
 
     KernelRegistry::instance().launch(kernel_handle, args, launch_config, num_cus, stream);
     const hipError_t err = hipGetLastError();
     TORCH_CHECK(err == hipSuccess, "WFP4A8 fused launch failed: ", hipGetErrorString(err));
-
-    const bool host_log = log_prefill_launch(args, call.plan, num_cus, num_topk, ngroup, kernel_handle, combine);
-    if (host_log) {
-        printf("[HOST] WFP4A8 occupancy=%d CTAs/CU (grid=%d), smem_dyn=%zu l1_ngroup=%d\n",
-               call.occupancy, call.plan.grid, prefill_smem_bytes(num_experts), ngroup);
-        fflush(stdout);
-    }
-    const bool synced = sync_prefill_if_requested(stream, copied_scales);
-    if (span_buf.defined() && host_log && synced) {
-        log_block_timer(span_buf, call.plan, rank_idx, ngroup);
-    }
 }
 
 // Keep the IPC header and the eleven Python slice positions compatible.
@@ -543,7 +442,7 @@ void register_wfp4a8_bindings(pybind11::module& m) {
         const auto cfg = prefill_config(ranks, experts, capacity, topk, h, ih);
         if (!cfg.model) return kInvalidKernelHandle;
         const auto combine = dtype ? parse_combine_type(*dtype) : CombineType::Fp8;
-        return default_prefill_handle(*cfg.model, {tokens, capacity, require_wfp4a8_gfx938(), combine});
+        return resolve_specialized_handle(*cfg.model, {tokens, capacity, require_wfp4a8_gfx938(), combine});
     });
     m.attr("WFP4A8_SCHEDULER_VERSION") = 2;
     m.def("get_symm_buffer_size_for_wfp4a8_mega_moe",

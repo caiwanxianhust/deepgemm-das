@@ -25,18 +25,11 @@ struct Bm64Plan {
     int dispatch_shards;
     int prepull_experts;
     int pull_ctas;
-    int waves;
-    PrefillVariant variant;
 };
 
-// Stack-owned host context. Only the selected wrapper knows whether the
-// second plane is usable and what schedule was actually sent to both kernels.
 struct PrefillLaunch {
     const PrefillOptions& options;
     bool two_planes;
-    Bm64Plan plan{};
-    bool using_cache = false;
-    int occupancy = 0;
 };
 
 // Generic and LinearM80 share an input order but not a scheduling protocol.
@@ -94,7 +87,7 @@ inline Bm64Plan resolve_prefill_plan(const PrefillModel& model, int tokens, int 
         }
     }
     return {cus * kPrefillCtasPerCu, schedule.dispatch_shards, schedule.prepull_experts,
-            schedule.pull_ctas, PrefillTileBase::kTotalWarps, variant};
+            schedule.pull_ctas};
 }
 
 inline int PrefillOptions::checked_ngroup(int ih, int tokens) const {
@@ -184,7 +177,7 @@ inline bool empty_prefill_launch(const LaunchConfig& rt) {
 // The all-zero problem key uses the same schedule for all model shapes.
 constexpr Bm64Plan generic_prefill_plan(int cus) {
     using Tile = Wfp4a8PrefillW4TileSpec<1>;
-    return {cus * static_cast<int>(Tile::kCTAsPerCU), 48, 0, 0, Tile::kTotalWarps, PrefillVariant::Generic};
+    return {cus * static_cast<int>(Tile::kCTAsPerCU), 48, 0, 0};
 }
 
 inline void apply_launch_overrides(Bm64Plan& plan, const PrefillOptions& options, int epr) {

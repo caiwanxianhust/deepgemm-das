@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <utility>
 
@@ -27,8 +26,8 @@ static_assert(wfp4a8::kPrefillMaxShards == wfp4a8::kW4A8Bm64L2TileCtas);
 // All return formats share the prepare + fused launch sequence. The scheduler
 // claims shards dynamically, so only one CTA needs to fit per CU.
 template <typename Problem, typename Tile, bool kCache>
-int launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan,
-                     bool cached, hipStream_t stream) {
+void launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan,
+                      bool cached, hipStream_t stream) {
     const auto kernel = &wfp4a8::mega_moe_wfp4a8_kernel_bm64<Problem, Tile, kCache>;
     const int experts = args.num_experts_per_rank * args.num_ranks;
     const size_t smem = wfp4a8::prefill_smem_bytes(experts);
@@ -39,8 +38,6 @@ int launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan
 #if DG_MEGAMOE_DBUG
     const char* level = std::getenv("DG_DBUG_LEVEL");
     dg_dbug_level_wfp4a8 = level ? std::atoi(level) : 2;
-    printf("[HOST] WFP4A8 DG_DBUG_LEVEL=%d\n", dg_dbug_level_wfp4a8);
-    fflush(stdout);
 #endif
     const wfp4a8::Wfp4a8PrefillShape shape{
         uint32_t(args.num_topk), uint32_t(args.hidden), uint32_t(args.intermediate_hidden)};
@@ -68,24 +65,21 @@ int launch_bm64_impl(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan
         args.sym_buffer, args.local_buffer, args.signal_buffers,
         args.rank_idx, args.num_experts_per_rank, args.num_ranks, args.num_tokens,
         args.num_max_tokens_per_rank, args.activation_clamp, args.fast_math,
-        static_cast<wfp4a8::W4A8BlockSpan*>(args.aux_diag_ptr),
         plan.prepull_experts, plan.pull_ctas, plan.dispatch_shards,
         cached, input);
-    return occ;
 }
 
 template <typename Problem, typename Tile>
-int launch_bm64(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan,
-                bool cached, hipStream_t stream) {
+void launch_bm64(const MegaMoeTensorArgs& args, const wfp4a8::Bm64Plan& plan,
+                 bool cached, hipStream_t stream) {
     // "cached" selects the shared control path, independently of weight layout.
     if constexpr (wfp4a8::KernelTraits<Problem, Tile, true>::kHasCacheReader) {
         // Below 2K tokens the unpacked plane costs more to read than it saves.
         if (args.prefill->two_planes && args.num_tokens >= 2048) {
-            args.prefill->using_cache = true;
             return launch_bm64_impl<Problem, Tile, true>(args, plan, cached, stream);
         }
     }
-    return launch_bm64_impl<Problem, Tile, false>(args, plan, cached, stream);
+    launch_bm64_impl<Problem, Tile, false>(args, plan, cached, stream);
 }
 
 template <typename Problem, typename Tile>
@@ -179,15 +173,16 @@ struct Wfp4a8PrefillWrapper {
     }
 
     static void launch(const MegaMoeTensorArgs& args, const LaunchConfig& rt, int cus, hipStream_t stream) {
-        auto& call = *args.prefill;
+        const auto& options = args.prefill->options;
+        wfp4a8::Bm64Plan plan;
         if constexpr (Problem::kNR == 0) {
-            call.plan = wfp4a8::generic_prefill_plan(cus);
+            plan = wfp4a8::generic_prefill_plan(cus);
         } else {
-            call.plan = query_plan(cus, args.num_tokens, args.num_experts_per_rank, rt,
-                                   args.num_max_tokens_per_rank);
+            plan = query_plan(cus, args.num_tokens, args.num_experts_per_rank, rt,
+                              args.num_max_tokens_per_rank);
         }
-        wfp4a8::apply_launch_overrides(call.plan, call.options, args.num_experts_per_rank);
-        call.occupancy = launch_bm64<Problem, Tile>(args, call.plan, call.options.cached_control, stream);
+        wfp4a8::apply_launch_overrides(plan, options, args.num_experts_per_rank);
+        launch_bm64<Problem, Tile>(args, plan, options.cached_control, stream);
     }
 };
 
